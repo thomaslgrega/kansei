@@ -5,19 +5,31 @@ A job board for engineers in Japan, filled from companies' Greenhouse, Lever, As
 ## Language
 
 **Board**:
-One company's job board on Greenhouse, Lever, Ashby or HRMOS, named by its source and token, such as `greenhouse:stripe` or `hrmos:visional`. A company can have more than one. Users add and follow boards, though the pages call them companies.
+One company's job board on Greenhouse, Lever, Ashby or HRMOS, named by its source and token, such as `greenhouse:stripe` or `hrmos:visional`. A company can have more than one. kansei discovers boards, and users add and follow them, though the pages call them companies.
 _Avoid_: Company, source
 
 **On kansei**:
-Said of a board kansei has and hasn't removed, so it reads the board on every ingest.
+Said of a board kansei has, and hasn't removed, and isn't gone, so the ingest reads it.
 _Avoid_: In the database, tracked, indexed
 
 **Add**:
-A user's putting a board on kansei by following one that isn't on it yet. Its candidates then show for everyone, not only the user who added it.
+A user's putting a board on kansei by looking up one that isn't on it yet, by its URL or its company name, whether or not they then follow it. Its candidates then show for everyone, not only the user who added it.
 _Avoid_: Suggest, request, submit, import
 
+**Discover**:
+kansei's putting a board on kansei itself, with no user involved, because it found the board in a web crawl and the board answered. It never discovers a removed board.
+_Avoid_: Add, import, crawl, seed
+
+**Removed**:
+Said of a board the owner took off kansei. It can't be added or discovered again.
+_Avoid_: Rejected, deleted, gone
+
+**Gone**:
+Said of a board kansei stopped reading because every read of it failed for seven days. Unlike a removed board, it comes back on kansei when a user adds it or kansei discovers it again.
+_Avoid_: Dead, removed, closed
+
 **Candidate**:
-A posting whose title is an engineering role and whose location is in Japan or remote without naming another place. An HRMOS posting that names no location counts as in Japan, and its headline on the board page counts as a title too.
+A posting whose title is an engineering role and whose location is in Japan, or remote and open to Japan: naming Japan, or saying worldwide, anywhere, global, APAC or Asia. A posting that says only remote doesn't count. An HRMOS posting that names no location counts as in Japan, and its headline on the board page counts as a title too.
 _Avoid_: Match, Japan posting
 
 **Company name**:
