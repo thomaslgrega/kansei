@@ -15,7 +15,7 @@ from openai.types.responses import ParsedResponse
 from pydantic import BaseModel, HttpUrl, ValidationError
 from sqlalchemy import ColumnElement, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import InstrumentedAttribute, Session
 
 from kansei.config import settings
 from kansei.db import OPEN_FOR, Board, BoardSource, Extraction, Follow, Posting, engine
@@ -60,7 +60,8 @@ def is_candidate(posting: JobPosting | Posting) -> bool:
     return bool(engineering and reachable)
 
 
-ONCE_A_DAY = timedelta(hours=24)
+def not_since_a_day(column: InstrumentedAttribute[datetime | None], now: datetime) -> ColumnElement[bool]:
+    return or_(column.is_(None), column <= now - timedelta(hours=24))
 
 
 def boards_to_fetch(session: Session, now: datetime) -> list[str]:
@@ -70,7 +71,7 @@ def boards_to_fetch(session: Session, now: datetime) -> list[str]:
         Posting.source == Board.source, Posting.token == Board.token, Posting.last_seen_at > now - OPEN_FOR
     )
     has_follower = exists().where(Follow.board_id == Board.id)
-    due = or_(Board.last_read_at.is_(None), Board.last_read_at <= now - ONCE_A_DAY)
+    due = not_since_a_day(Board.last_read_at, now)
     boards = session.scalars(
         select(Board).where(Board.status == "active", or_(has_listed, has_follower, due)).order_by(Board.id)
     )
@@ -82,13 +83,9 @@ def record_reads(session: Session, boards: list[str], now: datetime) -> None:
     session.execute(update(Board).where(tuple_(Board.source, Board.token).in_(pairs)).values(last_read_at=now))
 
 
-def name_and_logo_due(now: datetime) -> ColumnElement[bool]:
-    return or_(Board.name_and_logo_tried_at.is_(None), Board.name_and_logo_tried_at <= now - ONCE_A_DAY)
-
-
 def unnamed_boards(session: Session, now: datetime) -> list[Board]:
     return list(session.scalars(
-        select(Board).where(Board.name.is_(None), Board.status == "active", name_and_logo_due(now)).order_by(Board.id)
+        select(Board).where(Board.name.is_(None), Board.status == "active", not_since_a_day(Board.name_and_logo_tried_at, now)).order_by(Board.id)
     ))
 
 
@@ -129,7 +126,7 @@ def save_board_names(session: Session, names: dict[Board, str | None], now: date
 def boards_without_logo(session: Session, now: datetime) -> list[Board]:
     return list(session.scalars(
         select(Board)
-        .where(Board.logo_url.is_(None), Board.status == "active", name_and_logo_due(now))
+        .where(Board.logo_url.is_(None), Board.status == "active", not_since_a_day(Board.name_and_logo_tried_at, now))
         .order_by(Board.id)
     ))
 
