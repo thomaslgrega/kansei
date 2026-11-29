@@ -48,7 +48,7 @@ def is_candidate(posting: JobPosting | Posting) -> bool:
         r"|日本|東京|大阪|京都|福岡|名古屋|横浜|札幌|神戸|北海道|県",
         re.IGNORECASE,
     )
-    open_remote = re.compile(r"^remote$|anywhere|worldwide|global|apac|asia", re.IGNORECASE)
+    open_remote = re.compile(r"anywhere|worldwide|global|apac|asia", re.IGNORECASE)
     location = posting.location.strip()
     reachable = (
         in_japan.search(location)
