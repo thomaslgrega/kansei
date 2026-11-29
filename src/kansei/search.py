@@ -62,6 +62,21 @@ def board_match(q: str, company: str, token: str) -> BoardMatch | None:
     return None
 
 
+# Characters `words` always keeps in a word, so a name the narrowing below drops can't match.
+ALWAYS_IN_A_WORD = "0-9a-zA-Z_+#"
+
+
+def may_name_exactly(q: str, name: ColumnElement[str]) -> ColumnElement[bool]:
+    """Holds for every name `board_match` calls exact for q, since its first word is one of q's."""
+    first = "|".join(re.escape(word) for word in words(q))
+    return name.regexp_match(rf"^[^{ALWAYS_IN_A_WORD}]*({first})([^{ALWAYS_IN_A_WORD}]|$)", "i")
+
+
+def may_name_partly(q: str, name: ColumnElement[str]) -> ColumnElement[bool]:
+    """Holds for every name `board_match` calls partial for q, since one of its words starts with q's last."""
+    return name.regexp_match(rf"(^|[^{ALWAYS_IN_A_WORD}]){re.escape(words(q)[-1])}", "i")
+
+
 def words(text: str) -> list[str]:
     # + and # stay in a word, so "c++" is not "c".
     return re.findall(r"[\w+#]+", text.lower())
