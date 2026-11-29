@@ -34,7 +34,7 @@ def serve_greenhouse_board(ats, token: str = "kansei-test", name: str = "Kansei 
         greenhouse_job(1, "Backend Engineer", "Tokyo, Japan"),
         greenhouse_job(2, "Account Executive", "Tokyo, Japan"),
         greenhouse_job(3, "Frontend Engineer", "Berlin, Germany"),
-        greenhouse_job(4, "Platform Engineer", "Remote"),
+        greenhouse_job(4, "Platform Engineer", "Remote - Japan"),
         greenhouse_job(5, "Designer", "Osaka, Japan"),
         greenhouse_job(6, "Data Engineer", "Osaka, Japan"),
     ]})
@@ -68,7 +68,7 @@ def test_a_probe_hit_lists_the_titles_of_its_first_three_candidates(client, log_
         greenhouse_job(1, "Account Executive", "Tokyo, Japan"),
         greenhouse_job(2, "Backend Engineer", "Tokyo, Japan"),
         greenhouse_job(3, "Frontend Engineer", "Berlin, Germany"),
-        greenhouse_job(4, "Platform Engineer", "Remote"),
+        greenhouse_job(4, "Platform Engineer", "Remote - Japan"),
         greenhouse_job(5, "Data Engineer", "Osaka, Japan"),
         greenhouse_job(6, "Site Reliability Engineer", "Tokyo, Japan"),
     ]})
