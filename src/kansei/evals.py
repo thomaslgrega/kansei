@@ -440,7 +440,7 @@ def main() -> None:
     match sys.argv[1:]:
         case ["freeze", *urls]:
             with Session(engine) as session:
-                boards = boards_to_fetch(session)
+                boards = boards_to_fetch(session, datetime.now(UTC))
             asyncio.run(freeze(boards, urls))
         case ["freeze-test"]:
             asyncio.run(freeze(TEST_BOARDS, [], "test", k=3))

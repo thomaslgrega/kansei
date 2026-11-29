@@ -5,6 +5,7 @@ import statistics
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -12,12 +13,12 @@ import httpx
 from openai import AsyncOpenAI
 from openai.types.responses import ParsedResponse
 from pydantic import BaseModel, HttpUrl, ValidationError
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from kansei.config import settings
-from kansei.db import Board, BoardSource, Extraction, Follow, Posting, engine
+from kansei.db import OPEN_FOR, Board, BoardSource, Extraction, Follow, Posting, engine
 from kansei.llm import PostingFacts, cost_usd, extract, openai_client, prompt_snapshot
 from kansei.sources import (
     SOURCES,
@@ -59,16 +60,35 @@ def is_candidate(posting: JobPosting | Posting) -> bool:
     return bool(engineering and reachable)
 
 
-def boards_to_fetch(session: Session) -> list[str]:
+ONCE_A_DAY = timedelta(hours=24)
+
+
+def boards_to_fetch(session: Session, now: datetime) -> list[str]:
     if settings.boards is not None:
         return settings.boards
-    boards = session.scalars(select(Board).where(Board.status == "active").order_by(Board.id))
+    has_listed = exists().where(
+        Posting.source == Board.source, Posting.token == Board.token, Posting.last_seen_at > now - OPEN_FOR
+    )
+    has_follower = exists().where(Follow.board_id == Board.id)
+    due = or_(Board.last_read_at.is_(None), Board.last_read_at <= now - ONCE_A_DAY)
+    boards = session.scalars(
+        select(Board).where(Board.status == "active", or_(has_listed, has_follower, due)).order_by(Board.id)
+    )
     return [f"{board.source}:{board.token}" for board in boards]
 
 
-def unnamed_boards(session: Session) -> list[Board]:
+def record_reads(session: Session, boards: list[str], now: datetime) -> None:
+    pairs = [tuple(board.split(":", 1)) for board in boards]
+    session.execute(update(Board).where(tuple_(Board.source, Board.token).in_(pairs)).values(last_read_at=now))
+
+
+def name_and_logo_due(now: datetime) -> ColumnElement[bool]:
+    return or_(Board.name_and_logo_tried_at.is_(None), Board.name_and_logo_tried_at <= now - ONCE_A_DAY)
+
+
+def unnamed_boards(session: Session, now: datetime) -> list[Board]:
     return list(session.scalars(
-        select(Board).where(Board.name.is_(None), Board.status == "active").order_by(Board.id)
+        select(Board).where(Board.name.is_(None), Board.status == "active", name_and_logo_due(now)).order_by(Board.id)
     ))
 
 
@@ -92,7 +112,13 @@ async def fetch_board_names(client: httpx.AsyncClient, boards: list[Board]) -> d
     return dict(zip(boards, names))
 
 
-def save_board_names(session: Session, names: dict[Board, str | None]) -> None:
+def record_name_and_logo_tries(session: Session, boards: Iterable[Board], now: datetime) -> None:
+    ids = [board.id for board in boards]
+    session.execute(update(Board).where(Board.id.in_(ids)).values(name_and_logo_tried_at=now))
+
+
+def save_board_names(session: Session, names: dict[Board, str | None], now: datetime) -> None:
+    record_name_and_logo_tries(session, names, now)
     for board, name in names.items():
         if name is not None:
             session.execute(
@@ -100,9 +126,11 @@ def save_board_names(session: Session, names: dict[Board, str | None]) -> None:
             )
 
 
-def boards_without_logo(session: Session) -> list[Board]:
+def boards_without_logo(session: Session, now: datetime) -> list[Board]:
     return list(session.scalars(
-        select(Board).where(Board.logo_url.is_(None), Board.status == "active").order_by(Board.id)
+        select(Board)
+        .where(Board.logo_url.is_(None), Board.status == "active", name_and_logo_due(now))
+        .order_by(Board.id)
     ))
 
 
@@ -113,7 +141,8 @@ async def fetch_board_logos(client: httpx.AsyncClient, boards: list[Board]) -> d
     return dict(zip(boards, logos))
 
 
-def save_board_logos(session: Session, logos: dict[Board, str | None]) -> None:
+def save_board_logos(session: Session, logos: dict[Board, str | None], now: datetime) -> None:
+    record_name_and_logo_tries(session, logos, now)
     for board, logo in logos.items():
         if logo is not None:
             session.execute(
@@ -121,9 +150,17 @@ def save_board_logos(session: Session, logos: dict[Board, str | None]) -> None:
             )
 
 
+def board_client() -> httpx.AsyncClient:
+    # Requests past the cap wait for a connection, with no pool timeout, so a long queue doesn't fail them.
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(settings.request_timeout, pool=None),
+        limits=httpx.Limits(max_connections=settings.board_concurrency),
+    )
+
+
 async def fetch_all(boards: list[str]) -> dict[str, list[dict] | Exception]:
     parsed = [board.split(":", 1) for board in boards]
-    async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
+    async with board_client() as client:
         results = await asyncio.gather(
             *(SOURCES[source](client, token) for source, token in parsed),
             return_exceptions=True,
@@ -233,7 +270,7 @@ async def model_input(http: httpx.AsyncClient, job: JobPosting) -> str:
 
 
 async def fetch_texts(jobs: list[JobPosting]) -> list[str | Exception]:
-    async with httpx.AsyncClient(timeout=settings.request_timeout) as http:
+    async with board_client() as http:
         return await asyncio.gather(
             *(model_input(http, job) for job in jobs),
             return_exceptions=True,
@@ -266,22 +303,23 @@ async def extract_batch(
 
 
 async def amain() -> None:
+    now = datetime.now(UTC)
     with Session(engine) as session:
-        unnamed = unnamed_boards(session)
-        without_logo = boards_without_logo(session)
-    async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
+        unnamed = unnamed_boards(session, now)
+        without_logo = boards_without_logo(session, now)
+    async with board_client() as client:
         names, logos = await asyncio.gather(
             fetch_board_names(client, unnamed), fetch_board_logos(client, without_logo)
         )
     with Session(engine) as session, session.begin():
-        save_board_names(session, names)
-        save_board_logos(session, logos)
+        save_board_names(session, names, now)
+        save_board_logos(session, logos, now)
     for board, name in names.items():
         if name is None:
             print(f"  no company name for {board.source}:{board.token}")
 
     with Session(engine) as session:
-        to_fetch = boards_to_fetch(session)
+        to_fetch = boards_to_fetch(session, now)
     started = time.perf_counter()
     results = await fetch_all(to_fetch)
     elapsed = time.perf_counter() - started
@@ -300,6 +338,7 @@ async def amain() -> None:
     candidates = [job for job in postings if is_candidate(job)]
 
     with Session(engine) as session, session.begin():
+        record_reads(session, to_fetch, now)
         ids = save_postings(session, candidates, datetime.now(UTC))
 
     total = total_passed + total_failed

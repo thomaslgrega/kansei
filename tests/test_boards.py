@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import get_args
 
 import httpx
@@ -12,6 +12,7 @@ from kansei import (
     boards_without_logo,
     fetch_board_logos,
     fetch_board_names,
+    record_reads,
     remove_board,
     save_board_logos,
     save_board_names,
@@ -19,6 +20,8 @@ from kansei import (
     unnamed_boards,
 )
 from kansei.db import Board, BoardSource, Follow, Posting, Tracked, User
+
+NOW = datetime(2026, 11, 10, 9, 0, 5, tzinfo=UTC)
 
 
 def test_boards_to_fetch_reads_the_table_in_id_order(session, monkeypatch):
@@ -29,7 +32,62 @@ def test_boards_to_fetch_reads_the_table_in_id_order(session, monkeypatch):
     session.add(Board(source="greenhouse", token="a"))
     session.flush()
 
-    assert boards_to_fetch(session) == ["lever:b", "greenhouse:a"]
+    assert boards_to_fetch(session, NOW) == ["lever:b", "greenhouse:a"]
+
+
+def test_boards_to_fetch_reads_busy_boards_hourly_and_quiet_ones_daily(session, monkeypatch, make_posting):
+    monkeypatch.setattr(kansei.settings, "boards", None)
+    session.execute(delete(Board))
+    an_hour_ago = NOW - timedelta(hours=1)
+    followed = Board(source="greenhouse", token="followed", last_read_at=an_hour_ago)
+    ada = User(email="ada@example.com", password_hash="not a real hash")
+    session.add_all([
+        Board(source="lever", token="listed", last_read_at=an_hour_ago),
+        followed,
+        Board(source="ashby", token="read-23h", last_read_at=NOW - timedelta(hours=23)),
+        Board(source="greenhouse", token="read-25h", last_read_at=NOW - timedelta(hours=25)),
+        Board(source="hrmos", token="never-read"),
+        Board(source="lever", token="delisted", last_read_at=an_hour_ago),
+        Board(source="lever", token="other-source", last_read_at=an_hour_ago),
+        Board(source="greenhouse", token="removed", status="removed"),
+        ada,
+    ])
+    session.flush()
+    session.add(Follow(user_id=ada.id, board_id=followed.id))
+    save_postings(session, [
+        make_posting(source="lever", token="listed", url="https://example.com/listed"),
+        make_posting(source="greenhouse", token="removed", url="https://example.com/removed"),
+        make_posting(source="greenhouse", token="other-source", url="https://example.com/other-source"),
+    ], NOW - timedelta(days=1))
+    save_postings(session, [
+        make_posting(source="lever", token="delisted", url="https://example.com/delisted"),
+    ], NOW - timedelta(days=3))
+
+    assert boards_to_fetch(session, NOW) == [
+        "lever:listed",
+        "greenhouse:followed",
+        "greenhouse:read-25h",
+        "hrmos:never-read",
+    ]
+
+
+def test_record_reads_stamps_only_the_boards_read(session):
+    session.execute(delete(Board))
+    earlier = NOW - timedelta(hours=5)
+    session.add_all([
+        Board(source="lever", token="a", last_read_at=earlier),
+        Board(source="greenhouse", token="a", last_read_at=earlier),
+        Board(source="ashby", token="c"),
+    ])
+    session.flush()
+
+    record_reads(session, ["lever:a", "ashby:c", "greenhouse:not-on-kansei"], NOW)
+
+    assert session.execute(select(Board.source, Board.token, Board.last_read_at).order_by(Board.id)).all() == [
+        ("lever", "a", NOW),
+        ("greenhouse", "a", earlier),
+        ("ashby", "c", NOW),
+    ]
 
 
 def test_boards_to_fetch_skips_removed_boards(session, monkeypatch):
@@ -42,7 +100,7 @@ def test_boards_to_fetch_skips_removed_boards(session, monkeypatch):
     ])
     session.flush()
 
-    assert boards_to_fetch(session) == ["lever:a", "ashby:c"]
+    assert boards_to_fetch(session, NOW) == ["lever:a", "ashby:c"]
 
 
 def test_unnamed_boards_skips_removed_boards(session):
@@ -53,7 +111,7 @@ def test_unnamed_boards_skips_removed_boards(session):
     ])
     session.flush()
 
-    assert [(board.source, board.token) for board in unnamed_boards(session)] == [("lever", "a")]
+    assert [(board.source, board.token) for board in unnamed_boards(session, NOW)] == [("lever", "a")]
 
 
 def test_a_new_board_is_active(session):
@@ -76,7 +134,7 @@ def test_boards_to_fetch_returns_the_override_whatever_the_table_holds(session, 
     session.add(Board(source="greenhouse", token="a"))
     session.flush()
 
-    assert boards_to_fetch(session) == ["lever:mujininc"]
+    assert boards_to_fetch(session, NOW) == ["lever:mujininc"]
 
 
 @pytest.mark.parametrize("source", get_args(BoardSource))
@@ -104,10 +162,10 @@ async def test_naming_fetches_only_unnamed_boards_and_keeps_failures_null(sessio
             return httpx.Response(200, text="<html><head><title>Mujin</title></head></html>")
         return httpx.Response(404, json={"name": "Gone"})
 
-    unnamed = unnamed_boards(session)
+    unnamed = unnamed_boards(session, NOW)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         names = await fetch_board_names(client, unnamed)
-    save_board_names(session, names)
+    save_board_names(session, names, NOW)
 
     assert sorted(requested) == [
         "https://boards-api.greenhouse.io/v1/boards/gone",
@@ -124,6 +182,29 @@ async def test_naming_fetches_only_unnamed_boards_and_keeps_failures_null(sessio
     ]
 
 
+def test_the_name_and_logo_backfill_tries_a_board_at_most_once_a_day(session):
+    session.execute(delete(Board))
+    session.add_all([
+        Board(source="lever", token="never-tried"),
+        Board(source="lever", token="tried-23h", name_and_logo_tried_at=NOW - timedelta(hours=23)),
+        Board(source="lever", token="tried-25h", name_and_logo_tried_at=NOW - timedelta(hours=25)),
+        Board(source="lever", token="named", name="Named", name_and_logo_tried_at=NOW - timedelta(hours=25)),
+    ])
+    session.flush()
+
+    unnamed = unnamed_boards(session, NOW)
+    without_logo = boards_without_logo(session, NOW)
+    assert [board.token for board in unnamed] == ["never-tried", "tried-25h"]
+    assert [board.token for board in without_logo] == ["never-tried", "tried-25h", "named"]
+
+    save_board_names(session, dict.fromkeys(unnamed), NOW)
+    save_board_logos(session, dict.fromkeys(without_logo), NOW)
+    later = NOW + timedelta(hours=23)
+
+    assert [board.token for board in unnamed_boards(session, later)] == ["tried-23h"]
+    assert [board.token for board in boards_without_logo(session, later)] == ["tried-23h"]
+
+
 def test_save_board_names_never_overwrites_a_name_set_after_the_read(session):
     session.execute(delete(Board))
     renamed = Board(source="lever", token="mujininc")
@@ -133,7 +214,7 @@ def test_save_board_names_never_overwrites_a_name_set_after_the_read(session):
     session.flush()
     session.execute(update(Board).where(Board.id == renamed.id).values(name="Mujin Inc."))
 
-    save_board_names(session, {renamed: "Mujin", failed: None, fetched: "Anthropic"})
+    save_board_names(session, {renamed: "Mujin", failed: None, fetched: "Anthropic"}, NOW)
 
     assert session.execute(select(Board.source, Board.token, Board.name).order_by(Board.id)).all() == [
         ("lever", "mujininc", "Mujin Inc."),
@@ -233,10 +314,10 @@ async def test_the_ingest_fills_a_missing_logo_and_leaves_an_existing_one_alone(
             return httpx.Response(200, text='<html><img src="https://example.com/anthropic.png" alt="Anthropic Logo"></html>')
         return httpx.Response(404)
 
-    without_logo = boards_without_logo(session)
+    without_logo = boards_without_logo(session, NOW)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         logos = await fetch_board_logos(client, without_logo)
-    save_board_logos(session, logos)
+    save_board_logos(session, logos, NOW)
 
     assert sorted(requested) == [
         "https://job-boards.greenhouse.io/anthropic",
@@ -258,7 +339,7 @@ def test_save_board_logos_never_overwrites_a_logo_set_after_the_read(session):
     session.flush()
     session.execute(update(Board).where(Board.id == replaced.id).values(logo_url="https://example.com/new.png"))
 
-    save_board_logos(session, {replaced: "https://example.com/old.png", fetched: "https://example.com/anthropic.png"})
+    save_board_logos(session, {replaced: "https://example.com/old.png", fetched: "https://example.com/anthropic.png"}, NOW)
 
     assert session.execute(select(Board.token, Board.logo_url).order_by(Board.id)).all() == [
         ("mujininc", "https://example.com/new.png"),

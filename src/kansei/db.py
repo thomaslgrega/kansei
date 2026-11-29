@@ -62,6 +62,8 @@ class Board(Base):
     status: Mapped[BoardStatus] = mapped_column(String, server_default="active")
     # Empty for seeded boards.
     added_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    name_and_logo_tried_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     @property
