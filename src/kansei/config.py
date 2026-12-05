@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     database_url: SecretStr
     boards: list[str] | None = None
     request_timeout: float = 10.0
+    board_concurrency: int = 20
     openai_model: str = "gpt-6-luna"
     llm_max_postings: int = 300
     llm_daily_limit: int = 300
