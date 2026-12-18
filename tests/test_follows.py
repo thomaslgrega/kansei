@@ -1,10 +1,11 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 from test_api import FACTS, make_extraction
 
 from kansei import save_postings
-from kansei.db import Board
+from kansei.db import Board, Follow, User
 
 
 @pytest.fixture
@@ -39,6 +40,28 @@ def test_following_a_removed_board_is_409_and_follows_nothing(client, session, l
     assert response.status_code == 409
     assert response.json() == {"detail": "This company was removed from kansei and can't be added."}
     assert client.get("/api/me/follows").json() == []
+
+
+def test_following_a_gone_board_makes_it_active_and_keeps_its_earlier_follows(client, session, log_in_as, ats, boards):
+    gone = Board(source="ashby", token="kansei-gone", name="Gone K.K.", status="gone", failing_since=datetime(2026, 11, 1, tzinfo=UTC))
+    carol = User(email="carol@example.com", password_hash="not a real hash")
+    session.add_all([gone, carol])
+    session.flush()
+    session.add(Follow(user_id=carol.id, board_id=gone.id))
+    session.flush()
+    log_in_as("ada@example.com")
+
+    response = client.post("/api/me/follows", json={"source": "ashby", "token": "kansei-gone"})
+
+    assert response.status_code == 201
+    assert response.json() == {"source": "ashby", "token": "kansei-gone", "company": "Gone K.K.", "logo_url": None}
+    assert session.execute(select(Board.status, Board.failing_since).where(Board.id == gone.id)).one() == ("active", None)
+    ada = session.scalar(select(User.id).where(User.email == "ada@example.com"))
+    assert session.scalars(select(Follow.user_id).where(Follow.board_id == gone.id).order_by(Follow.user_id)).all() == [
+        carol.id,
+        ada,
+    ]
+    assert ats.requested == []
 
 
 def test_unfollowing_removes_only_that_follow(client, log_in_as, boards):
@@ -195,13 +218,17 @@ def test_follow_endpoints_refuse_a_logged_out_user(client, ats, boards, method, 
 
 
 def test_a_posting_says_whether_it_has_a_board_to_follow(client, session, make_posting, boards):
-    session.add(Board(source="ashby", token="kansei-removed", status="removed"))
+    session.add_all([
+        Board(source="ashby", token="kansei-removed", status="removed"),
+        Board(source="hrmos", token="kansei-gone", status="gone"),
+    ])
     ids = save_postings(
         session,
         [
             make_posting(token="kansei-test", url="https://example.com/board"),
             make_posting(source="url", token="kansei-test", url="https://example.com/pasted"),
             make_posting(source="ashby", token="kansei-removed", url="https://example.com/removed"),
+            make_posting(source="hrmos", token="kansei-gone", url="https://example.com/gone"),
         ],
         datetime.now(UTC),
     )
@@ -212,6 +239,7 @@ def test_a_posting_says_whether_it_has_a_board_to_follow(client, session, make_p
         "https://example.com/board": True,
         "https://example.com/pasted": False,
         "https://example.com/removed": False,
+        "https://example.com/gone": True,
     }
 
 

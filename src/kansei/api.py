@@ -20,6 +20,7 @@ from sqlalchemy import (
     select,
     true,
     tuple_,
+    update,
 )
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.exc import IntegrityError
@@ -498,9 +499,13 @@ class ProbeOut(BaseModel):
     message: str | None = None
 
 
-def board_named(source: str, token: str) -> Select[tuple[Board]]:
+def named(source: str, token: str) -> ColumnElement[bool]:
     # Ignores case, so pasting `Acme` can't add a second copy of a removed `acme`.
-    return select(Board).where(Board.source == source, func.lower(Board.token) == token.lower())
+    return and_(Board.source == source, func.lower(Board.token) == token.lower())
+
+
+def board_named(source: str, token: str) -> Select[tuple[Board]]:
+    return select(Board).where(named(source, token))
 
 
 NO_BOARD_AT_URL = "No board found at that URL."
@@ -584,6 +589,10 @@ def new_counts(user: CurrentUser, session: SessionDep, japanese: str = "any", sp
 @api.post("/me/follows", status_code=201)
 async def follow(body: BoardIn, user: CurrentUser, session: SessionDep, http: HttpDep, response: Response) -> BoardOut:
     user_id = user.id
+    # Before the FOR SHARE lock, so two followers of one gone board can't deadlock upgrading theirs.
+    session.execute(
+        update(Board).where(named(body.source, body.token), Board.status == "gone").values(status="active", failing_since=None)
+    )
     board = locked_board(session, body.source, body.token)
     if board is None:
         session.rollback()

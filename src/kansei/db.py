@@ -41,7 +41,7 @@ class Base(DeclarativeBase):
 
 
 BoardSource = Literal["greenhouse", "lever", "ashby", "hrmos"]
-BoardStatus = Literal["active", "removed"]
+BoardStatus = Literal["active", "removed", "gone"]
 
 
 class Board(Base):
@@ -63,6 +63,8 @@ class Board(Base):
     # Empty for seeded boards.
     added_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the board's current run of failed reads began; empty after a successful read.
+    failing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     name_and_logo_tried_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -117,7 +119,7 @@ class Posting(Base):
         select(Board.logo_url).where(Board.source == source, Board.token == token).scalar_subquery()
     )
     has_board: Mapped[bool] = column_property(
-        exists().where(Board.source == source, Board.token == token, Board.status == "active")
+        exists().where(Board.source == source, Board.token == token, Board.status != "removed")
     )
 
     @hybrid_property
