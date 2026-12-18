@@ -20,7 +20,6 @@ from sqlalchemy import (
     select,
     true,
     tuple_,
-    update,
 )
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.exc import IntegrityError
@@ -499,13 +498,9 @@ class ProbeOut(BaseModel):
     message: str | None = None
 
 
-def named(source: str, token: str) -> ColumnElement[bool]:
-    # Ignores case, so pasting `Acme` can't add a second copy of a removed `acme`.
-    return and_(Board.source == source, func.lower(Board.token) == token.lower())
-
-
 def board_named(source: str, token: str) -> Select[tuple[Board]]:
-    return select(Board).where(named(source, token))
+    # Ignores case, so pasting `Acme` can't add a second copy of a removed `acme`.
+    return select(Board).where(Board.source == source, func.lower(Board.token) == token.lower())
 
 
 NO_BOARD_AT_URL = "No board found at that URL."
@@ -572,8 +567,8 @@ def list_follows(user: CurrentUser, session: SessionDep) -> list[BoardOut]:
 
 
 def locked_board(session: Session, source: str, token: str) -> Board | None:
-    # FOR SHARE waits out a concurrent removal, so no follow lands after its DELETE.
-    return session.scalar(board_named(source, token).with_for_update(read=True))
+    # Waits out a concurrent removal or ingest, so no follow lands on a board removed or gone meanwhile.
+    return session.scalar(board_named(source, token).with_for_update().execution_options(populate_existing=True))
 
 
 @api.get("/me/follows/new")
@@ -589,10 +584,6 @@ def new_counts(user: CurrentUser, session: SessionDep, japanese: str = "any", sp
 @api.post("/me/follows", status_code=201)
 async def follow(body: BoardIn, user: CurrentUser, session: SessionDep, http: HttpDep, response: Response) -> BoardOut:
     user_id = user.id
-    # Before the FOR SHARE lock, so two followers of one gone board can't deadlock upgrading theirs.
-    session.execute(
-        update(Board).where(named(body.source, body.token), Board.status == "gone").values(status="active", failing_since=None)
-    )
     board = locked_board(session, body.source, body.token)
     if board is None:
         session.rollback()
@@ -607,6 +598,8 @@ async def follow(body: BoardIn, user: CurrentUser, session: SessionDep, http: Ht
         board = locked_board(session, body.source, body.token)
     if board.status == "removed":
         raise HTTPException(status_code=409, detail="This company was removed from kansei and can't be added.")
+    if board.status == "gone":
+        board.status, board.failing_since = "active", None
     created = session.scalar(
         insert(Follow)
         .values(user_id=user_id, board_id=board.id)

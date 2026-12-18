@@ -81,7 +81,7 @@ def boards_to_fetch(session: Session, now: datetime) -> list[str]:
     return [f"{board.source}:{board.token}" for board in boards]
 
 
-def board_pairs(boards: Iterable[str]) -> ColumnElement[bool]:
+def board_in(boards: Iterable[str]) -> ColumnElement[bool]:
     return tuple_(Board.source, Board.token).in_([tuple(board.split(":", 1)) for board in boards])
 
 
@@ -89,14 +89,14 @@ def record_reads(session: Session, results: dict[str, list[dict] | Exception], n
     """Stamp the boards read and track their failed reads; return the boards that went gone."""
     failed = [board for board, result in results.items() if isinstance(result, Exception)]
     succeeded = [board for board, result in results.items() if not isinstance(result, Exception)]
-    session.execute(update(Board).where(board_pairs(results)).values(last_read_at=now))
-    session.execute(update(Board).where(board_pairs(succeeded)).values(failing_since=None))
+    session.execute(update(Board).where(board_in(results)).values(last_read_at=now))
+    session.execute(update(Board).where(board_in(succeeded)).values(failing_since=None))
     session.execute(
-        update(Board).where(board_pairs(failed)).values(failing_since=func.coalesce(Board.failing_since, now))
+        update(Board).where(board_in(failed)).values(failing_since=func.coalesce(Board.failing_since, now))
     )
     gone = session.execute(
         update(Board)
-        .where(board_pairs(failed), Board.status == "active", Board.failing_since <= now - GONE_AFTER)
+        .where(board_in(failed), Board.status == "active", Board.failing_since <= now - GONE_AFTER)
         .values(status="gone")
         .returning(Board.id, Board.source, Board.token)
     )
