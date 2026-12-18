@@ -1,0 +1,157 @@
+import httpx
+import pytest
+from sqlalchemy import delete, select
+
+from kansei import discover
+from kansei.db import Board, Posting
+from kansei.discover import Report, SourceReport
+from kansei.sources import ASHBY_BOARD, GREENHOUSE_BOARD, HRMOS_BOARD, LEVER_BOARD
+
+INDEX = "index.commoncrawl.org"
+
+
+def lines(*urls: str) -> httpx.Response:
+    return httpx.Response(200, text="".join(f'{{"url": "{url}"}}\n' for url in urls))
+
+
+def pages(count: int) -> httpx.Response:
+    return httpx.Response(200, json={"pages": count, "pageSize": 1, "blocks": count})
+
+
+def greenhouse_jobs(*jobs: tuple[str, str]) -> httpx.Response:
+    return httpx.Response(200, json={"jobs": [
+        {
+            "id": number,
+            "title": title,
+            "absolute_url": f"https://job-boards.greenhouse.io/x/jobs/{number}",
+            "updated_at": "2026-11-01T00:00:00Z",
+            "location": {"name": location},
+        }
+        for number, (title, location) in enumerate(jobs)
+    ]})
+
+
+def lever_jobs(*jobs: tuple[str, str]) -> httpx.Response:
+    return httpx.Response(200, json=[
+        {
+            "id": str(number),
+            "text": title,
+            "hostedUrl": f"https://jobs.lever.co/x/{number}",
+            "createdAt": 1793491200000,
+            "categories": {"location": location},
+            "descriptionPlain": "Build things.",
+        }
+        for number, (title, location) in enumerate(jobs)
+    ])
+
+
+class FakeWeb:
+    def __init__(self) -> None:
+        # Each key serves its responses in turn, repeating the last.
+        self.index: dict[tuple[str, str, str], list[httpx.Response]] = {}
+        self.ats: dict[str, httpx.Response] = {}
+
+    def serve_crawl(self, crawl: str, prefix: str, *page_responses: httpx.Response | list[httpx.Response]) -> None:
+        self.index[(crawl, prefix, "count")] = [pages(len(page_responses))]
+        for number, response in enumerate(page_responses):
+            self.index[(crawl, prefix, str(number))] = response if isinstance(response, list) else [response]
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host != INDEX:
+            return self.ats.get(str(request.url), httpx.Response(404))
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[
+                {"id": crawl, "cdx-api": f"https://{INDEX}/{crawl}-index"}
+                for crawl in ["CC-MAIN-2026-47", "CC-MAIN-2026-43", "CC-MAIN-2026-39"]
+            ])
+        params = request.url.params
+        page = "count" if params.get("showNumPages") == "true" else params["page"]
+        key = (request.url.path.removeprefix("/").removesuffix("-index"), params["url"].removesuffix("/*"), page)
+        responses = self.index.get(key, [pages(0)] if page == "count" else [httpx.Response(404)])
+        return responses.pop(0) if len(responses) > 1 else responses[0]
+
+
+@pytest.fixture
+def web(monkeypatch):
+    monkeypatch.setattr(discover, "RETRY_DELAYS", (0, 0))
+    web = FakeWeb()
+    web.serve_crawl(
+        "CC-MAIN-2026-47",
+        "boards.greenhouse.io",
+        lines(
+            "https://boards.greenhouse.io/acme/jobs/1",
+            "https://boards.greenhouse.io/embed/job_board?for=embedco",
+            "https://boards.greenhouse.io/embed/job_app?token=123",
+            "https://boards.greenhouse.io/",
+        ),
+        [httpx.Response(504), lines("https://boards.greenhouse.io/Stripe/jobs/9")],
+    )
+    web.serve_crawl("CC-MAIN-2026-47", "job-boards.greenhouse.io", lines("https://job-boards.greenhouse.io/Acme/jobs/2"))
+    web.serve_crawl(
+        "CC-MAIN-2026-47",
+        "jobs.lever.co",
+        lines("https://jobs.lever.co/removedco/a", "https://jobs.lever.co/deadco", "https://jobs.lever.co/leverco/b"),
+    )
+    web.serve_crawl("CC-MAIN-2026-47", "jobs.ashbyhq.com", httpx.Response(404))
+    web.serve_crawl("CC-MAIN-2026-47", "hrmos.co/pages", lines("https://hrmos.co/pages/hrco/jobs/1"))
+    web.serve_crawl("CC-MAIN-2026-43", "jobs.lever.co", lines("https://jobs.lever.co/LeverCo/c", "https://jobs.lever.co/olderco"))
+    web.serve_crawl("CC-MAIN-2026-43", "jobs.ashbyhq.com", lines("https://jobs.ashbyhq.com/ashco/d"))
+    web.serve_crawl("CC-MAIN-2026-43", "hrmos.co/pages", [httpx.Response(503)])
+    web.serve_crawl("CC-MAIN-2026-39", "jobs.lever.co", lines("https://jobs.lever.co/tooold"))
+
+    web.ats[GREENHOUSE_BOARD.format(token="acme")] = greenhouse_jobs(
+        ("Backend Engineer", "Tokyo, Japan"), ("SRE Engineer", "Remote - Worldwide"), ("Recruiter", "Tokyo")
+    )
+    web.ats[GREENHOUSE_BOARD.format(token="embedco")] = greenhouse_jobs(("Frontend Engineer", "Berlin"))
+    web.ats[GREENHOUSE_BOARD.format(token="Stripe")] = greenhouse_jobs(("Backend Engineer", "Tokyo"))
+    web.ats[LEVER_BOARD.format(token="removedco")] = lever_jobs(("Backend Engineer", "Tokyo"))
+    web.ats[LEVER_BOARD.format(token="leverco")] = lever_jobs(("Mobile Engineer", "Tokyo"), ("Data Engineer", "Remote"))
+    web.ats[LEVER_BOARD.format(token="olderco")] = lever_jobs(("Platform Engineer", "Osaka"))
+    web.ats[LEVER_BOARD.format(token="tooold")] = lever_jobs(("Platform Engineer", "Osaka"))
+    web.ats[ASHBY_BOARD.format(token="ashco")] = httpx.Response(200, json={"jobs": []})
+    web.ats[HRMOS_BOARD.format(token="hrco")] = httpx.Response(200, text=(
+        '<a href="/pages/hrco/jobs/1"><h2>バックエンドエンジニア</h2></a>'
+        '<a href="/pages/hrco/jobs/2"><h2>営業</h2></a>'
+    ))
+    return web
+
+
+@pytest.fixture
+def boards_on_kansei(session):
+    session.execute(delete(Board))
+    session.add_all([
+        Board(source="greenhouse", token="stripe", name="Stripe"),
+        Board(source="lever", token="removedco", status="removed"),
+    ])
+    session.commit()
+
+
+async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boards_on_kansei):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        report = await discover.discover(session, client, crawls=2, dry_run=True)
+
+    assert report == Report(
+        crawls_read=["CC-MAIN-2026-47"],
+        crawls_incomplete=["CC-MAIN-2026-43"],
+        sources={
+            "greenhouse": SourceReport(found=3, new=2, answered=2, with_candidates=1, candidates=2),
+            "lever": SourceReport(found=4, new=3, answered=2, with_candidates=2, candidates=2),
+            "ashby": SourceReport(found=1, new=1, answered=1, with_candidates=0, candidates=0),
+            "hrmos": SourceReport(found=1, new=1, answered=1, with_candidates=1, candidates=1),
+        },
+    )
+
+
+def snapshot(session) -> list[tuple]:
+    boards = session.execute(select(Board.source, Board.token, Board.status, Board.name).order_by(Board.id))
+    postings = session.execute(select(Posting.url, Posting.last_seen_at).order_by(Posting.id))
+    return [*map(tuple, boards), *map(tuple, postings)]
+
+
+async def test_a_dry_run_leaves_the_database_unchanged(session, web, boards_on_kansei):
+    before = snapshot(session)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        await discover.discover(session, client, crawls=2, dry_run=True)
+
+    assert snapshot(session) == before
