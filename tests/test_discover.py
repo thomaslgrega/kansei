@@ -46,10 +46,10 @@ def lever_jobs(*jobs: tuple[str, str]) -> httpx.Response:
 
 
 class FakeWeb:
-    def __init__(self) -> None:
+    def __init__(self, ats) -> None:
         # Each key serves its responses in turn, repeating the last.
         self.index: dict[tuple[str, str, str], list[httpx.Response]] = {}
-        self.ats: dict[str, httpx.Response] = {}
+        self.ats = ats
 
     def serve_crawl(self, crawl: str, prefix: str, *page_responses: httpx.Response | list[httpx.Response]) -> None:
         self.index[(crawl, prefix, "count")] = [pages(len(page_responses))]
@@ -58,7 +58,7 @@ class FakeWeb:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host != INDEX:
-            return self.ats.get(str(request.url), httpx.Response(404))
+            return self.ats.handle(request)
         if request.url.path == "/collinfo.json":
             return httpx.Response(200, json=[
                 {"id": crawl, "cdx-api": f"https://{INDEX}/{crawl}-index"}
@@ -72,9 +72,9 @@ class FakeWeb:
 
 
 @pytest.fixture
-def web(monkeypatch):
+def web(monkeypatch, ats):
     monkeypatch.setattr(discover, "RETRY_DELAYS", (0, 0))
-    web = FakeWeb()
+    web = FakeWeb(ats)
     web.serve_crawl(
         "CC-MAIN-2026-47",
         "boards.greenhouse.io",
@@ -96,28 +96,30 @@ def web(monkeypatch):
     web.serve_crawl("CC-MAIN-2026-47", "hrmos.co/pages", lines("https://hrmos.co/pages/hrco/jobs/1"))
     web.serve_crawl("CC-MAIN-2026-43", "jobs.lever.co", lines("https://jobs.lever.co/LeverCo/c", "https://jobs.lever.co/olderco"))
     web.serve_crawl("CC-MAIN-2026-43", "jobs.ashbyhq.com", lines("https://jobs.ashbyhq.com/ashco/d"))
-    web.serve_crawl("CC-MAIN-2026-43", "hrmos.co/pages", [httpx.Response(503)])
+    web.serve_crawl("CC-MAIN-2026-43", "boards.greenhouse.io", [httpx.Response(503)])
+    web.serve_crawl("CC-MAIN-2026-43", "hrmos.co/pages", lines("https://hrmos.co/pages/hrco2/jobs/5"))
     web.serve_crawl("CC-MAIN-2026-39", "jobs.lever.co", lines("https://jobs.lever.co/tooold"))
 
-    web.ats[GREENHOUSE_BOARD.format(token="acme")] = greenhouse_jobs(
+    web.ats.pages[GREENHOUSE_BOARD.format(token="acme")] = greenhouse_jobs(
         ("Backend Engineer", "Tokyo, Japan"), ("SRE Engineer", "Remote - Worldwide"), ("Recruiter", "Tokyo")
     )
-    web.ats[GREENHOUSE_BOARD.format(token="embedco")] = greenhouse_jobs(("Frontend Engineer", "Berlin"))
-    web.ats[GREENHOUSE_BOARD.format(token="Stripe")] = greenhouse_jobs(("Backend Engineer", "Tokyo"))
-    web.ats[LEVER_BOARD.format(token="removedco")] = lever_jobs(("Backend Engineer", "Tokyo"))
-    web.ats[LEVER_BOARD.format(token="leverco")] = lever_jobs(("Mobile Engineer", "Tokyo"), ("Data Engineer", "Remote"))
-    web.ats[LEVER_BOARD.format(token="olderco")] = lever_jobs(("Platform Engineer", "Osaka"))
-    web.ats[LEVER_BOARD.format(token="tooold")] = lever_jobs(("Platform Engineer", "Osaka"))
-    web.ats[ASHBY_BOARD.format(token="ashco")] = httpx.Response(200, json={"jobs": []})
-    web.ats[HRMOS_BOARD.format(token="hrco")] = httpx.Response(200, text=(
+    web.ats.pages[GREENHOUSE_BOARD.format(token="embedco")] = greenhouse_jobs(("Frontend Engineer", "Berlin"))
+    web.ats.pages[GREENHOUSE_BOARD.format(token="Stripe")] = greenhouse_jobs(("Backend Engineer", "Tokyo"))
+    web.ats.pages[LEVER_BOARD.format(token="removedco")] = lever_jobs(("Backend Engineer", "Tokyo"))
+    web.ats.pages[LEVER_BOARD.format(token="leverco")] = lever_jobs(("Mobile Engineer", "Tokyo"), ("Data Engineer", "Remote"))
+    web.ats.pages[LEVER_BOARD.format(token="olderco")] = lever_jobs(("Platform Engineer", "Osaka"))
+    web.ats.pages[LEVER_BOARD.format(token="tooold")] = lever_jobs(("Platform Engineer", "Osaka"))
+    web.ats.pages[ASHBY_BOARD.format(token="ashco")] = httpx.Response(200, json={"jobs": []})
+    web.ats.pages[HRMOS_BOARD.format(token="hrco")] = httpx.Response(200, text=(
         '<a href="/pages/hrco/jobs/1"><h2>バックエンドエンジニア</h2></a>'
         '<a href="/pages/hrco/jobs/2"><h2>営業</h2></a>'
     ))
+    web.ats.pages[HRMOS_BOARD.format(token="hrco2")] = httpx.Response(200, text='<a href="/pages/hrco2/jobs/5"><h2>営業</h2></a>')
     return web
 
 
 @pytest.fixture
-def boards_on_kansei(session):
+def boards_kansei_has(session):
     session.execute(delete(Board))
     session.add_all([
         Board(source="greenhouse", token="stripe", name="Stripe"),
@@ -126,7 +128,7 @@ def boards_on_kansei(session):
     session.commit()
 
 
-async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boards_on_kansei):
+async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boards_kansei_has):
     async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
         report = await discover.discover(session, client, crawls=2, dry_run=True)
 
@@ -134,10 +136,10 @@ async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boa
         crawls_read=["CC-MAIN-2026-47"],
         crawls_incomplete=["CC-MAIN-2026-43"],
         sources={
-            "greenhouse": SourceReport(found=3, new=2, answered=2, with_candidates=1, candidates=2),
-            "lever": SourceReport(found=4, new=3, answered=2, with_candidates=2, candidates=2),
-            "ashby": SourceReport(found=1, new=1, answered=1, with_candidates=0, candidates=0),
-            "hrmos": SourceReport(found=1, new=1, answered=1, with_candidates=1, candidates=1),
+            "greenhouse": SourceReport(found=3, unknown=2, answered=2, with_candidates=1, candidates=2),
+            "lever": SourceReport(found=4, unknown=3, answered=2, with_candidates=2, candidates=2),
+            "ashby": SourceReport(found=1, unknown=1, answered=1, with_candidates=0, candidates=0),
+            "hrmos": SourceReport(found=2, unknown=2, answered=2, with_candidates=1, candidates=1),
         },
     )
 
@@ -148,7 +150,7 @@ def snapshot(session) -> list[tuple]:
     return [*map(tuple, boards), *map(tuple, postings)]
 
 
-async def test_a_dry_run_leaves_the_database_unchanged(session, web, boards_on_kansei):
+async def test_a_dry_run_leaves_the_database_unchanged(session, web, boards_kansei_has):
     before = snapshot(session)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:

@@ -14,6 +14,7 @@ from kansei import JobPosting, board_client, board_jobs, is_candidate
 from kansei.config import settings
 from kansei.db import Board, engine
 from kansei.sources import (
+    BOARD_HOSTS,
     HRMOS_BOARD,
     HRMOS_JOB,
     SLUG,
@@ -33,7 +34,7 @@ INDEX_TIMEOUT = httpx.Timeout(120, pool=None)
 @dataclass
 class SourceReport:
     found: int = 0
-    new: int = 0
+    unknown: int = 0
     answered: int = 0
     with_candidates: int = 0
     candidates: int = 0
@@ -64,24 +65,30 @@ async def index_lines(client: httpx.AsyncClient, api: str, params: dict[str, str
     return response.text.splitlines()
 
 
+async def prefix_urls(client: httpx.AsyncClient, api: str, prefix: str, urls: list[str]) -> None:
+    query = {"url": f"{prefix}/*", "output": "json", "fl": "url"}
+    count = await index_lines(client, api, {**query, "showNumPages": "true"})
+    pages = json.loads(count[0])["pages"] if count else 0
+    for page in range(pages):
+        lines = await index_lines(client, api, {**query, "page": str(page)})
+        urls += [json.loads(line)["url"] for line in lines if line.strip()]
+
+
 async def crawl_urls(client: httpx.AsyncClient, api: str) -> tuple[list[str], bool]:
     urls: list[str] = []
-    try:
-        for prefix in PREFIXES:
-            query = {"url": f"{prefix}/*", "output": "json", "fl": "url"}
-            count = await index_lines(client, api, {**query, "showNumPages": "true"})
-            pages = json.loads(count[0])["pages"] if count else 0
-            for page in range(pages):
-                lines = await index_lines(client, api, {**query, "page": str(page)})
-                urls += [json.loads(line)["url"] for line in lines if line.strip()]
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        return urls, False
-    return urls, True
+    complete = True
+    for prefix in PREFIXES:
+        try:
+            await prefix_urls(client, api, prefix, urls)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            # Skips the rest of this host only, keeping the pages it read.
+            complete = False
+    return urls, complete
 
 
 def board_of(url: str) -> tuple[str, str] | None:
     parts = urlsplit(url)
-    if parts.hostname in {"boards.greenhouse.io", "job-boards.greenhouse.io"} and parts.path.startswith("/embed/"):
+    if BOARD_HOSTS.get(parts.hostname or "") == "greenhouse" and parts.path.startswith("/embed/"):
         token = parse_qs(parts.query).get("for", [""])[0]
         return ("greenhouse", token) if SLUG.fullmatch(token) else None
     try:
@@ -127,7 +134,7 @@ async def probe(client: httpx.AsyncClient, limit: asyncio.Semaphore, source: str
         return await board_jobs(client, source, token)
 
 
-async def discover(session: Session, client: httpx.AsyncClient, crawls: int = 12, dry_run: bool = True) -> Report:
+async def discover(session: Session, client: httpx.AsyncClient, crawls: int, dry_run: bool) -> Report:
     if not dry_run:
         raise NotImplementedError("discovery only does dry runs so far")
     report = Report()
@@ -142,15 +149,15 @@ async def discover(session: Session, client: httpx.AsyncClient, crawls: int = 12
     known = {tuple(row) for row in session.execute(select(Board.source, func.lower(Board.token)))}
     # Ends the read, so the long probe holds no lock on boards.
     session.rollback()
-    new = [(source, token) for source, token in found if (source, token.lower()) not in known]
+    unknown = [(source, token) for source, token in found if (source, token.lower()) not in known]
     limit = asyncio.Semaphore(settings.board_concurrency)
-    results = await asyncio.gather(*(probe(client, limit, source, token) for source, token in new))
+    results = await asyncio.gather(*(probe(client, limit, source, token) for source, token in unknown))
 
     for source, _ in found:
         report.sources[source].found += 1
-    for (source, _), jobs in zip(new, results, strict=True):
+    for (source, _), jobs in zip(unknown, results, strict=True):
         counts = report.sources[source]
-        counts.new += 1
+        counts.unknown += 1
         if jobs is None:
             continue
         candidates = sum(is_candidate(job) for job in jobs)
@@ -163,10 +170,10 @@ async def discover(session: Session, client: httpx.AsyncClient, crawls: int = 12
 def show(report: Report) -> None:
     print(f"read {len(report.crawls_read)} crawls in full: {', '.join(report.crawls_read) or '(none)'}")
     for crawl in report.crawls_incomplete:
-        print(f"  incomplete {crawl}: an index page kept failing")
+        print(f"  incomplete {crawl}: an index page kept failing, so the rest of its host was skipped")
     for source, counts in report.sources.items():
         print(
-            f"{source}: {counts.found} tokens found, {counts.new} new, {counts.answered} answered, "
+            f"{source}: {counts.found} tokens found, {counts.unknown} unknown to kansei, {counts.answered} answered, "
             f"{counts.with_candidates} boards with candidates, {counts.candidates} candidates"
         )
 
