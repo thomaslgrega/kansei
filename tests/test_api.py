@@ -528,30 +528,55 @@ def test_filtered_out_says_the_japanese_or_specialty_filters_hide_every_match(cl
     assert answers == [(0, True), (0, True), (0, True), (1, False), (1, False), (0, False)]
 
 
-def test_a_search_names_the_boards_matching_it_exact_ones_first(client, session):
+def test_a_search_names_the_boards_matching_it_exact_ones_first(client, session, make_posting):
+    crew = [f"{number:02}" for number in range(1, 12)]
     session.add_all([
         Board(source="lever", token="kansei-orbital", name="Kansei Orbital"),
         Board(source="greenhouse", token="kansei-orbit", name="Kansei Orbit"),
+        Board(source="ashby", token="kansei-orbis", name="Kansei Orbis"),
+        Board(source="lever", token="kansei-orbex", name="Kansei Orbex"),
         Board(source="ashby", token="kansei-gone", status="removed"),
         Board(source="ashby", token="kansei-orb", name="Orb", status="removed"),
+        Board(source="hrmos", token="kansei-jp", name="カンセイ株式会社"),
+        Board(source="lever", token="kansei-crew", name="Kansei Crew"),
+        *(Board(source="greenhouse", token=f"kansei-crew-{number}", name=f"Kansei Crew {number}") for number in crew),
     ])
-    queries = ["kansei orbit backend", "kansei-gone", "kansei orb", ""]
+    now = datetime.now(UTC)
+    postings = [
+        ("greenhouse", "kansei-orbit", "Backend Engineer", now),
+        ("ashby", "kansei-orbis", "Backend Engineer", now - timedelta(days=3)),
+        ("lever", "kansei-orbex", "Accountant", now),
+        ("hrmos", "kansei-jp", "Backend Engineer", now),
+        *(("greenhouse", f"kansei-crew-{number}", "Backend Engineer", now) for number in crew),
+    ]
+    for source, token, title, seen_at in postings:
+        url = f"https://example.com/{token}"
+        ids = save_postings(session, [make_posting(title, source=source, token=token, id=token, url=url)], seen_at)
+        session.add(make_extraction(ids[url], 6, "Builds things."))
+    queries = ["kansei orbit backend", "kansei-gone", "kansei orb", "カンセイ", "kansei crew", "", "--"]
 
-    matched = {query: client.get("/api/postings", params={"q": query}).json()["matched_boards"] for query in queries}
+    matched = {
+        query: [
+            (board["source"], board["token"], board["company"], board["exact"], board["removed"])
+            for board in client.get("/api/postings", params={"q": query}).json()["matched_boards"]
+        ]
+        for query in queries
+    }
 
     assert matched == {
-        "kansei orbit backend": [
-            {"source": "greenhouse", "token": "kansei-orbit", "company": "Kansei Orbit", "exact": True, "removed": False},
-        ],
-        "kansei-gone": [
-            {"source": "ashby", "token": "kansei-gone", "company": "kansei-gone", "exact": True, "removed": True},
-        ],
+        "kansei orbit backend": [("greenhouse", "kansei-orbit", "Kansei Orbit", True, False)],
+        "kansei-gone": [("ashby", "kansei-gone", "kansei-gone", True, True)],
         "kansei orb": [
-            {"source": "ashby", "token": "kansei-orb", "company": "Orb", "exact": True, "removed": True},
-            {"source": "greenhouse", "token": "kansei-orbit", "company": "Kansei Orbit", "exact": False, "removed": False},
-            {"source": "lever", "token": "kansei-orbital", "company": "Kansei Orbital", "exact": False, "removed": False},
+            ("ashby", "kansei-orb", "Orb", True, True),
+            ("greenhouse", "kansei-orbit", "Kansei Orbit", False, False),
+        ],
+        "カンセイ": [("hrmos", "kansei-jp", "カンセイ株式会社", False, False)],
+        "kansei crew": [
+            ("lever", "kansei-crew", "Kansei Crew", True, False),
+            *(("greenhouse", f"kansei-crew-{number}", f"Kansei Crew {number}", False, False) for number in crew[:9]),
         ],
         "": [],
+        "--": [],
     }
 
 

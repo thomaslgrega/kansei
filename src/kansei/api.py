@@ -9,7 +9,18 @@ import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import ColumnElement, Row, Select, delete, func, select, true, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Row,
+    Select,
+    and_,
+    delete,
+    func,
+    or_,
+    select,
+    true,
+    tuple_,
+)
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -33,7 +44,13 @@ from kansei.db import (
 from kansei.japanese import JapaneseRequirement, japanese_requirement, passes_japanese
 from kansei.llm import PostingFacts, prompt_snapshot
 from kansei.ratelimit import PROBE_PER_USER, Now, rate_limit
-from kansei.search import board_match, matches_search
+from kansei.search import (
+    board_match,
+    matches_search,
+    may_name_exactly,
+    may_name_partly,
+    words,
+)
 from kansei.sources import (
     SLUG,
     SOURCES,
@@ -128,6 +145,7 @@ class PostingsPage(BaseModel):
 
 
 PAGE_SIZE = 50
+MATCHED_BOARDS = 10
 CANDIDATE_COLUMNS = (Posting.id, Posting.source, Posting.token, Posting.title, Posting.headline, Posting.location)
 
 
@@ -213,9 +231,34 @@ def candidate_rows(session: Session, statement: Select[tuple[Posting, dict, str]
 
 
 def matched_boards(session: Session, q: str) -> list[MatchedBoard]:
-    if not q.strip():
+    if not words(q):
         return []
-    matched = [
+    prompt_sha, _ = prompt_snapshot()
+    extracted = (
+        select(Posting.id)
+        .join(Extraction, Extraction.posting_id == Posting.id)
+        .where(
+            Posting.source == Board.source,
+            Posting.token == Board.token,
+            Posting.listed,
+            Extraction.model == settings.openai_model,
+            Extraction.prompt_sha == prompt_sha,
+        )
+        .exists()
+    )
+    names = (func.coalesce(Board.name, Board.token), Board.token)
+    boards = session.scalars(select(Board).where(or_(
+        *(may_name_exactly(q, name) for name in names),
+        and_(or_(*(may_name_partly(q, name) for name in names)), extracted),
+    )))
+    matched = sorted(
+        ((match, board) for board in boards if (match := board_match(q, board.company, board.token))),
+        key=lambda pair: (pair[0] != "exact", pair[1].company.lower(), pair[1].source, pair[1].token),
+    )
+    partial = [(board.source, board.token) for match, board in matched if match == "partial"]
+    of_partial = filtered_postings("any", None).where(tuple_(Posting.source, Posting.token).in_(partial))
+    hiring = {(row.source, row.token) for row in candidate_rows(session, of_partial)}
+    return [
         MatchedBoard(
             source=board.source,
             token=board.token,
@@ -223,10 +266,9 @@ def matched_boards(session: Session, q: str) -> list[MatchedBoard]:
             exact=match == "exact",
             removed=board.status == "removed",
         )
-        for board in session.scalars(select(Board))
-        if (match := board_match(q, board.company, board.token))
-    ]
-    return sorted(matched, key=lambda board: (not board.exact, board.company.lower(), board.source, board.token))
+        for match, board in matched
+        if match == "exact" or (board.source, board.token) in hiring
+    ][:MATCHED_BOARDS]
 
 
 def asked_board(
