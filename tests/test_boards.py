@@ -19,7 +19,7 @@ from kansei import (
     save_postings,
     unnamed_boards,
 )
-from kansei.db import Board, BoardSource, Follow, Posting, Tracked, User
+from kansei.db import Board, BoardSource, BoardStatus, Follow, Posting, Tracked, User
 
 NOW = datetime(2026, 11, 10, 9, 0, 5, tzinfo=UTC)
 
@@ -81,7 +81,7 @@ def test_record_reads_stamps_only_the_boards_read(session):
     ])
     session.flush()
 
-    record_reads(session, ["lever:a", "ashby:c", "greenhouse:not-on-kansei"], NOW)
+    record_reads(session, {"lever:a": [], "ashby:c": httpx.ConnectError("down"), "greenhouse:not-on-kansei": []}, NOW)
 
     assert session.execute(select(Board.source, Board.token, Board.last_read_at).order_by(Board.id)).all() == [
         ("lever", "a", NOW),
@@ -90,28 +90,71 @@ def test_record_reads_stamps_only_the_boards_read(session):
     ]
 
 
-def test_boards_to_fetch_skips_removed_boards(session, monkeypatch):
+def test_record_reads_marks_a_board_gone_once_its_reads_have_failed_for_seven_days(session):
+    session.execute(delete(Board))
+    down = httpx.ConnectError("down")
+    session.add_all([
+        Board(source="lever", token="back", failing_since=NOW - timedelta(days=8)),
+        Board(source="lever", token="first-failure"),
+        Board(source="lever", token="failing-6d", failing_since=NOW - timedelta(days=6)),
+        Board(source="lever", token="failing-7d", failing_since=NOW - timedelta(days=7)),
+        Board(source="greenhouse", token="failing-8d", failing_since=NOW - timedelta(days=8)),
+        Board(source="lever", token="not-read", failing_since=NOW - timedelta(days=8)),
+        Board(source="lever", token="removed", status="removed", failing_since=NOW - timedelta(days=8)),
+    ])
+    session.flush()
+
+    gone = record_reads(session, {
+        "lever:back": [{"id": "1"}],
+        "lever:first-failure": down,
+        "lever:failing-6d": down,
+        "lever:failing-7d": down,
+        "greenhouse:failing-8d": httpx.HTTPStatusError("404", request=None, response=None),
+        "lever:removed": down,
+    }, NOW)
+
+    assert gone == ["lever:failing-7d", "greenhouse:failing-8d"]
+    assert session.execute(select(Board.token, Board.status, Board.failing_since).order_by(Board.id)).all() == [
+        ("back", "active", None),
+        ("first-failure", "active", NOW),
+        ("failing-6d", "active", NOW - timedelta(days=6)),
+        ("failing-7d", "gone", NOW - timedelta(days=7)),
+        ("failing-8d", "gone", NOW - timedelta(days=8)),
+        ("not-read", "active", NOW - timedelta(days=8)),
+        ("removed", "removed", NOW - timedelta(days=8)),
+    ]
+
+
+def test_boards_to_fetch_skips_removed_and_gone_boards_even_with_followers(session, monkeypatch):
     monkeypatch.setattr(kansei.settings, "boards", None)
     session.execute(delete(Board))
+    gone = Board(source="hrmos", token="d", status="gone")
+    ada = User(email="ada@example.com", password_hash="not a real hash")
     session.add_all([
         Board(source="lever", token="a"),
         Board(source="greenhouse", token="b", status="removed"),
         Board(source="ashby", token="c"),
+        gone,
+        ada,
     ])
+    session.flush()
+    session.add(Follow(user_id=ada.id, board_id=gone.id))
     session.flush()
 
     assert boards_to_fetch(session, NOW) == ["lever:a", "ashby:c"]
 
 
-def test_unnamed_boards_skips_removed_boards(session):
+def test_the_name_and_logo_backfill_skips_removed_and_gone_boards(session):
     session.execute(delete(Board))
     session.add_all([
         Board(source="lever", token="a"),
         Board(source="greenhouse", token="b", status="removed"),
+        Board(source="ashby", token="c", status="gone"),
     ])
     session.flush()
 
     assert [(board.source, board.token) for board in unnamed_boards(session, NOW)] == [("lever", "a")]
+    assert [(board.source, board.token) for board in boards_without_logo(session, NOW)] == [("lever", "a")]
 
 
 def test_a_new_board_is_active(session):
@@ -127,6 +170,14 @@ def test_the_database_rejects_an_unknown_board_status(session):
 
     with pytest.raises(IntegrityError, match="ck_boards_status"):
         session.flush()
+
+
+def test_the_database_accepts_every_board_status(session):
+    session.execute(delete(Board))
+    session.add_all(Board(source="lever", token=status, status=status) for status in get_args(BoardStatus))
+    session.flush()
+
+    assert session.scalars(select(Board.status).order_by(Board.id)).all() == ["active", "removed", "gone"]
 
 
 def test_boards_to_fetch_returns_the_override_whatever_the_table_holds(session, monkeypatch):
@@ -281,6 +332,18 @@ def test_removing_a_board_deletes_only_its_follows_and_keeps_its_postings_and_tr
         select(Tracked.user_id, Tracked.posting_id, Tracked.stage, Tracked.note).where(Tracked.user_id.in_(user_ids))
     ).all() == [
         (ada.id, ids["https://example.com/junk"], "applied", "Called back"),
+    ]
+
+
+def test_removing_a_gone_board_makes_it_removed(session):
+    session.execute(delete(Board))
+    session.add(Board(source="greenhouse", token="kansei-gone", status="gone"))
+    session.flush()
+
+    remove_board(session, "greenhouse:kansei-gone")
+
+    assert session.execute(select(Board.source, Board.token, Board.status)).all() == [
+        ("greenhouse", "kansei-gone", "removed"),
     ]
 
 
