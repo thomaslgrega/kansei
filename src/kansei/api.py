@@ -521,10 +521,22 @@ async def fetch_board(http: httpx.AsyncClient, source: str, token: str) -> Fetch
     return FetchedBoard(jobs, name, logo)
 
 
+def add_board(session: Session, user_id: int, source: str, token: str, fetched: FetchedBoard) -> Board:
+    # Until commit, waits out a concurrent add of the board in any case, which the unique (source, token) misses.
+    session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"{source}:{token.lower()}", 0))))
+    if session.scalar(board_named(source, token)) is None:
+        session.execute(
+            insert(Board)
+            .values(source=source, token=token, name=fetched.name, logo_url=fetched.logo, added_by=user_id)
+            .on_conflict_do_nothing()
+        )
+    return locked_board(session, source, token)
+
+
 def probe_hit(session: Session, user_id: int, source: str, token: str, fetched: FetchedBoard) -> ProbeHit:
-    board = session.scalar(board_named(source, token))
+    board = locked_board(session, source, token)
     candidates = [job for job in fetched.jobs if is_candidate(job)]
-    return ProbeHit(
+    hit = ProbeHit(
         source=source,
         token=board.token if board else token,
         company=(board.name if board else None) or fetched.name,
@@ -534,6 +546,13 @@ def probe_hit(session: Session, user_id: int, source: str, token: str, fetched: 
         state="not_on_kansei" if board is None else "removed" if board.status == "removed" else "on_kansei",
         following=board is not None and session.get(Follow, (user_id, board.id)) is not None,
     )
+    if board is None:
+        add_board(session, user_id, source, token, fetched)
+    elif board.status == "gone":
+        board.status, board.failing_since = "active", None
+    # Holds one board's lock at a time, so a lookup can't deadlock with the ingest or another lookup.
+    session.commit()
+    return hit
 
 
 @api.get("/probe")
@@ -590,12 +609,7 @@ async def follow(body: BoardIn, user: CurrentUser, session: SessionDep, http: Ht
         fetched = await fetch_board(http, body.source, body.token)
         if fetched is None:
             raise HTTPException(status_code=404, detail=f"No board {body.token} on {body.source}.")
-        session.execute(
-            insert(Board)
-            .values(source=body.source, token=body.token, name=fetched.name, logo_url=fetched.logo, added_by=user_id)
-            .on_conflict_do_nothing()
-        )
-        board = locked_board(session, body.source, body.token)
+        board = add_board(session, user_id, body.source, body.token, fetched)
     if board.status == "removed":
         raise HTTPException(status_code=409, detail="This company was removed from kansei and can't be added.")
     if board.status == "gone":
