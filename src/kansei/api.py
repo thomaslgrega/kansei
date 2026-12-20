@@ -522,12 +522,14 @@ async def fetch_board(http: httpx.AsyncClient, source: str, token: str) -> Fetch
 
 
 def add_board(session: Session, user_id: int, source: str, token: str, fetched: FetchedBoard) -> Board:
-    # Does nothing when a concurrent lookup added the board first.
-    session.execute(
-        insert(Board)
-        .values(source=source, token=token, name=fetched.name, logo_url=fetched.logo, added_by=user_id)
-        .on_conflict_do_nothing()
-    )
+    # Until commit, waits out a concurrent add of the board in any case, which the unique (source, token) misses.
+    session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"{source}:{token.lower()}", 0))))
+    if session.scalar(board_named(source, token)) is None:
+        session.execute(
+            insert(Board)
+            .values(source=source, token=token, name=fetched.name, logo_url=fetched.logo, added_by=user_id)
+            .on_conflict_do_nothing()
+        )
     return locked_board(session, source, token)
 
 

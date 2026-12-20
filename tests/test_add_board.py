@@ -527,6 +527,16 @@ def test_probing_a_name_returns_every_board_it_finds_across_sources(client, sess
             },
         ],
     }
+    ada = session.scalar(select(User.id).where(User.email == "ada@example.com"))
+    assert session.execute(
+        select(Board.source, Board.token, Board.name, Board.status, Board.added_by)
+        .where(Board.token.in_(["kansei-test", "kanseitest"]))
+        .order_by(Board.source)
+    ).all() == [
+        ("ashby", "kanseitest", "Kansei Ashby", "active", ada),
+        ("greenhouse", "kansei-test", "Kansei Test K.K.", "active", ada),
+        ("lever", "kansei-test", "Kansei Test (Lever)", "removed", None),
+    ]
 
 
 @pytest.mark.parametrize("name", ["株式会社メルカリ", "", "   ", "K.K.", "Inc., Ltd."])
@@ -671,7 +681,19 @@ def test_probing_a_board_not_on_kansei_adds_it_with_its_adder_name_and_logo(clie
     response = client.get("/api/probe", params={"q": "https://job-boards.greenhouse.io/kansei-test"})
 
     ada = session.scalar(select(User.id).where(User.email == "ada@example.com"))
-    assert [(hit["state"], hit["following"]) for hit in response.json()["hits"]] == [("not_on_kansei", False)]
+    assert response.json() == {
+        "message": None,
+        "hits": [{
+            "source": "greenhouse",
+            "token": "kansei-test",
+            "company": "Kansei Test K.K.",
+            "titles": ["Backend Engineer", "Platform Engineer", "Data Engineer"],
+            "candidates": 3,
+            "state": "not_on_kansei",
+            "following": False,
+            "logo_url": FETCHED_LOGO,
+        }],
+    }
     assert session.execute(
         select(Board.source, Board.token, Board.name, Board.logo_url, Board.status, Board.added_by)
         .where(Board.token.ilike("kansei-test"))
@@ -695,7 +717,19 @@ def test_probing_brings_a_gone_board_back_and_leaves_a_removed_one_removed(
 
     response = client.get("/api/probe", params={"q": "https://job-boards.greenhouse.io/kansei-test"})
 
-    assert [(hit["state"], hit["following"]) for hit in response.json()["hits"]] == [(state, False)]
+    assert response.json() == {
+        "message": None,
+        "hits": [{
+            "source": "greenhouse",
+            "token": "kansei-test",
+            "company": "Kansei Test K.K.",
+            "titles": ["Backend Engineer", "Platform Engineer", "Data Engineer"],
+            "candidates": 3,
+            "state": state,
+            "following": False,
+            "logo_url": None,
+        }],
+    }
     assert session.execute(
         select(Board.status, Board.failing_since, Board.added_by).where(Board.token.ilike("kansei-test"))
     ).all() == [(*after, None)]
@@ -720,15 +754,14 @@ def test_following_a_board_after_probing_it_follows_the_board_the_probe_added(cl
 def wait_until_a_query_waits_on_a_lock() -> None:
     with engine.connect() as watcher:
         for _ in range(200):
-            if watcher.scalar(text(
-                "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and query like 'INSERT INTO boards%'"
-            )):
+            if watcher.scalar(text("select count(*) from pg_stat_activity where wait_event_type = 'Lock'")):
                 return
             time.sleep(0.01)
     raise AssertionError("no query waited on a lock")
 
 
-def test_two_lookups_adding_the_same_board_at_once_leave_one_board():
+@pytest.mark.parametrize("second_token", ["kansei-race", "Kansei-Race"])
+def test_two_lookups_adding_the_same_board_at_once_leave_one_board(second_token):
     fetched = FetchedBoard(jobs=[], name="Kansei Test K.K.", logo=None)
     with Session(engine) as first, Session(engine) as second:
         users = [User(email=f"{name}@race.example.com", password_hash="not a real hash") for name in ("ada", "bob")]
@@ -739,12 +772,13 @@ def test_two_lookups_adding_the_same_board_at_once_leave_one_board():
             add_board(first, ada, "greenhouse", "kansei-race", fetched)
             hits = []
             second_lookup = threading.Thread(
-                target=lambda: hits.append(probe_hit(second, bob, "greenhouse", "kansei-race", fetched))
+                target=lambda: hits.append(probe_hit(second, bob, "greenhouse", second_token, fetched))
             )
             second_lookup.start()
             wait_until_a_query_waits_on_a_lock()
             first.commit()
             second_lookup.join(timeout=5)
+            assert not second_lookup.is_alive()
 
             assert [(hit.state, hit.following) for hit in hits] == [("not_on_kansei", False)]
             assert first.execute(
@@ -752,6 +786,6 @@ def test_two_lookups_adding_the_same_board_at_once_leave_one_board():
             ).all() == [("kansei-race", ada)]
         finally:
             first.rollback()
-            first.execute(delete(Board).where(Board.token == "kansei-race"))
+            first.execute(delete(Board).where(Board.token.ilike("kansei-race")))
             first.execute(delete(User).where(User.id.in_([ada, bob])))
             first.commit()
