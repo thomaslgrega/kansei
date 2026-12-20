@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release HEAD: build and push the image, run migrations, then deploy the service and the ingest job.
+# Release HEAD: build and push the image, run migrations, then deploy the service and the ingest and discover jobs.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -18,10 +18,14 @@ gcloud run jobs deploy migrate --image="$image" --wait
 gcloud run deploy kansei --image="$image"
 # Timeout under the scheduler interval and no retries, so ingest runs never overlap.
 gcloud run jobs deploy ingest --image="$image" --task-timeout=50m --max-retries=0
+# No retries: next week's run reads again any crawl this one didn't finish.
+gcloud run jobs deploy discover --image="$image" --command=kansei-discover --task-timeout=24h --max-retries=0
 
-deployed=$(gcloud run jobs describe ingest --format='value(spec.template.spec.template.spec.containers[0].image)')
-if [[ "$deployed" != "$image" ]]; then
-  echo "ingest runs $deployed, expected $image" >&2
-  exit 1
-fi
+for job in ingest discover; do
+  deployed=$(gcloud run jobs describe "$job" --format='value(spec.template.spec.template.spec.containers[0].image)')
+  if [[ "$deployed" != "$image" ]]; then
+    echo "$job runs $deployed, expected $image" >&2
+    exit 1
+  fi
+done
 echo "Released $commit"

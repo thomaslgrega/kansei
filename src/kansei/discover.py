@@ -1,18 +1,19 @@
 import argparse
 import asyncio
 import json
-import sys
 from dataclasses import dataclass, field
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from sqlalchemy import func, select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from kansei import JobPosting, board_client, board_jobs, is_candidate
 from kansei.config import settings
-from kansei.db import Board, engine
+from kansei.db import Board, Crawl, engine
 from kansei.sources import (
     BOARD_HOSTS,
     HRMOS_BOARD,
@@ -38,10 +39,13 @@ class SourceReport:
     answered: int = 0
     with_candidates: int = 0
     candidates: int = 0
+    added: int = 0
+    brought_back: int = 0
 
 
 @dataclass
 class Report:
+    crawls_read_before: list[str] = field(default_factory=list)
     crawls_read: list[str] = field(default_factory=list)
     crawls_incomplete: list[str] = field(default_factory=list)
     sources: dict[str, SourceReport] = field(default_factory=lambda: {source: SourceReport() for source in SOURCES})
@@ -97,13 +101,57 @@ def board_of(url: str) -> tuple[str, str] | None:
         return None
 
 
-def distinct_boards(urls: list[str]) -> list[tuple[str, str]]:
-    boards: dict[tuple[str, str], tuple[str, str]] = {}
-    for url in urls:
+class Found(NamedTuple):
+    source: str
+    token: str
+    crawl: str
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.source, self.token.lower())
+
+
+def distinct_boards(urls: list[tuple[str, str]]) -> list[Found]:
+    """Turn (crawl, url) pairs, newest crawl first, into boards, each in the first casing and crawl seen."""
+    boards: dict[tuple[str, str], Found] = {}
+    for crawl, url in urls:
         board = board_of(url)
         if board is not None:
-            boards.setdefault((board[0], board[1].lower()), board)
+            found = Found(*board, crawl)
+            boards.setdefault(found.key, found)
     return list(boards.values())
+
+
+def boards_on_kansei(session: Session) -> dict[tuple[str, str], Board]:
+    """Every board, removed and gone ones too, by source and lowercased token."""
+    boards = session.execute(select(Board.id, Board.source, Board.token, Board.status))
+    return {(board.source, board.token.lower()): board for board in boards}
+
+
+def save(session: Session, answered: list[Found], crawls_read: list[str], report: Report) -> None:
+    # Read again, since users may have added boards while the probes ran.
+    on_kansei = boards_on_kansei(session)
+    new = [found for found in answered if found.key not in on_kansei]
+    if new:
+        added = session.scalars(
+            insert(Board).on_conflict_do_nothing().returning(Board.source),
+            [{"source": found.source, "token": found.token, "discovered_in": found.crawl} for found in new],
+        )
+        for source in added:
+            report.sources[source].added += 1
+    known = [on_kansei[found.key].id for found in answered if found.key in on_kansei]
+    if known:
+        back = session.scalars(
+            update(Board)
+            .where(Board.id.in_(known), Board.status == "gone")
+            .values(status="active", failing_since=None)
+            .returning(Board.source)
+        )
+        for source in back:
+            report.sources[source].brought_back += 1
+    if crawls_read:
+        session.execute(insert(Crawl).on_conflict_do_nothing(), [{"id": crawl} for crawl in crawls_read])
+    session.commit()
 
 
 async def hrmos_listing(client: httpx.AsyncClient, token: str) -> list[JobPosting] | None:
@@ -135,32 +183,34 @@ async def probe(client: httpx.AsyncClient, limit: asyncio.Semaphore, source: str
 
 
 async def discover(session: Session, client: httpx.AsyncClient, crawls: int, dry_run: bool) -> Report:
-    if not dry_run:
-        raise NotImplementedError("discovery only does dry runs so far")
     report = Report()
-    collections = (await index_get(client, COLLECTIONS)).raise_for_status().json()
-    urls: list[str] = []
-    for collection in collections[:crawls]:
+    collections = (await index_get(client, COLLECTIONS)).raise_for_status().json()[:crawls]
+    read_before = set(session.scalars(select(Crawl.id)))
+    session.rollback()
+    report.crawls_read_before = [collection["id"] for collection in collections if collection["id"] in read_before]
+    unread = [collection for collection in collections if collection["id"] not in read_before]
+    if not unread:
+        return report
+
+    urls: list[tuple[str, str]] = []
+    for collection in unread:
         crawl_found, complete = await crawl_urls(client, collection["cdx-api"])
-        urls += crawl_found
+        urls += [(collection["id"], url) for url in crawl_found]
         (report.crawls_read if complete else report.crawls_incomplete).append(collection["id"])
 
     found = distinct_boards(urls)
-    # A gone board is probed again, so that it can come back.
-    known = {
-        tuple(row)
-        for row in session.execute(select(Board.source, func.lower(Board.token)).where(Board.status != "gone"))
-    }
+    on_kansei = boards_on_kansei(session)
     # Ends the read, so the long probe holds no lock on boards.
     session.rollback()
-    to_probe = [(source, token) for source, token in found if (source, token.lower()) not in known]
+    # A gone board is probed again, so that it can come back.
+    to_probe = [board for board in found if board.key not in on_kansei or on_kansei[board.key].status == "gone"]
     limit = asyncio.Semaphore(settings.board_concurrency)
-    results = await asyncio.gather(*(probe(client, limit, source, token) for source, token in to_probe))
+    results = await asyncio.gather(*(probe(client, limit, board.source, board.token) for board in to_probe))
 
-    for source, _ in found:
-        report.sources[source].found += 1
-    for (source, _), jobs in zip(to_probe, results, strict=True):
-        counts = report.sources[source]
+    for board in found:
+        report.sources[board.source].found += 1
+    for board, jobs in zip(to_probe, results, strict=True):
+        counts = report.sources[board.source]
         counts.probed += 1
         if jobs is None:
             continue
@@ -168,10 +218,15 @@ async def discover(session: Session, client: httpx.AsyncClient, crawls: int, dry
         counts.answered += 1
         counts.with_candidates += candidates > 0
         counts.candidates += candidates
+    if not dry_run:
+        answered = [board for board, jobs in zip(to_probe, results, strict=True) if jobs is not None]
+        save(session, answered, report.crawls_read, report)
     return report
 
 
-def show(report: Report) -> None:
+def show(report: Report, dry_run: bool) -> None:
+    if report.crawls_read_before:
+        print(f"skipped {len(report.crawls_read_before)} crawls read before: {', '.join(report.crawls_read_before)}")
     print(f"read {len(report.crawls_read)} crawls in full: {', '.join(report.crawls_read) or '(none)'}")
     for crawl in report.crawls_incomplete:
         print(f"  incomplete {crawl}: an index page kept failing, so the rest of its host was skipped")
@@ -179,20 +234,19 @@ def show(report: Report) -> None:
         print(
             f"{source}: {counts.found} tokens found, {counts.probed} probed, {counts.answered} answered, "
             f"{counts.with_candidates} boards with candidates, {counts.candidates} candidates"
+            + ("" if dry_run else f", {counts.added} added, {counts.brought_back} brought back")
         )
 
 
 async def amain(crawls: int, dry_run: bool) -> None:
     with Session(engine) as session:
         async with board_client() as client:
-            show(await discover(session, client, crawls, dry_run))
+            show(await discover(session, client, crawls, dry_run), dry_run)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="kansei-discover", description="Find boards in Common Crawl's URL index.")
     parser.add_argument("--dry-run", action="store_true", help="probe and report, writing nothing")
-    parser.add_argument("--crawls", type=int, default=12, help="how many of the newest crawls to read (default 12)")
+    parser.add_argument("--crawls", type=int, default=12, help="how many of the newest crawls to consider, reading those not read before (default 12)")
     args = parser.parse_args()
-    if not args.dry_run:
-        sys.exit("kansei-discover writes nothing yet: run it with --dry-run")
     asyncio.run(amain(args.crawls, args.dry_run))

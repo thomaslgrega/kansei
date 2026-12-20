@@ -60,8 +60,10 @@ class Board(Base):
     name: Mapped[str | None]
     logo_url: Mapped[str | None]
     status: Mapped[BoardStatus] = mapped_column(String, server_default="active")
-    # Empty for seeded boards.
+    # Empty unless a user added the board.
     added_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    # The crawl ID, such as CC-MAIN-2026-43; empty for seeded and added boards.
+    discovered_in: Mapped[str | None]
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # When the board's current run of failed reads began; empty after a successful read.
     failing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -176,6 +178,15 @@ class Follow(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     board_id: Mapped[int] = mapped_column(ForeignKey("boards.id"), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Crawl(Base):
+    """A Common Crawl crawl that discovery read in full."""
+
+    __tablename__ = "crawls"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class RateLimit(Base):

@@ -1,9 +1,11 @@
+from datetime import UTC, datetime
+
 import httpx
 import pytest
 from sqlalchemy import delete, select
 
 from kansei import discover
-from kansei.db import Board, Posting
+from kansei.db import Board, Crawl, Posting
 from kansei.discover import Report, SourceReport
 from kansei.sources import ASHBY_BOARD, GREENHOUSE_BOARD, HRMOS_BOARD, LEVER_BOARD
 
@@ -50,6 +52,7 @@ class FakeWeb:
         # Each key serves its responses in turn, repeating the last.
         self.index: dict[tuple[str, str, str], list[httpx.Response]] = {}
         self.ats = ats
+        self.requested: list[str] = []
 
     def serve_crawl(self, crawl: str, prefix: str, *page_responses: httpx.Response | list[httpx.Response]) -> None:
         self.index[(crawl, prefix, "count")] = [pages(len(page_responses))]
@@ -59,6 +62,7 @@ class FakeWeb:
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host != INDEX:
             return self.ats.handle(request)
+        self.requested.append(str(request.url))
         if request.url.path == "/collinfo.json":
             return httpx.Response(200, json=[
                 {"id": crawl, "cdx-api": f"https://{INDEX}/{crawl}-index"}
@@ -121,11 +125,12 @@ def web(monkeypatch, ats):
 
 @pytest.fixture
 def boards_kansei_has(session):
+    session.execute(delete(Crawl))
     session.execute(delete(Board))
     session.add_all([
         Board(source="greenhouse", token="stripe", name="Stripe"),
         Board(source="lever", token="removedco", status="removed"),
-        Board(source="ashby", token="goneco", status="gone"),
+        Board(source="ashby", token="goneco", status="gone", failing_since=datetime(2026, 12, 1, tzinfo=UTC)),
     ])
     session.commit()
 
@@ -147,9 +152,12 @@ async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boa
 
 
 def snapshot(session) -> list[tuple]:
-    boards = session.execute(select(Board.source, Board.token, Board.status, Board.name).order_by(Board.id))
+    boards = session.execute(
+        select(Board.source, Board.token, Board.status, Board.name, Board.failing_since).order_by(Board.id)
+    )
     postings = session.execute(select(Posting.url, Posting.last_seen_at).order_by(Posting.id))
-    return [*map(tuple, boards), *map(tuple, postings)]
+    crawls = session.execute(select(Crawl.id, Crawl.read_at).order_by(Crawl.id))
+    return [*map(tuple, boards), *map(tuple, postings), *map(tuple, crawls)]
 
 
 async def test_a_dry_run_leaves_the_database_unchanged(session, web, boards_kansei_has):
@@ -159,3 +167,65 @@ async def test_a_dry_run_leaves_the_database_unchanged(session, web, boards_kans
         await discover.discover(session, client, crawls=2, dry_run=True)
 
     assert snapshot(session) == before
+
+
+def boards_on_kansei(session) -> list[tuple]:
+    rows = session.execute(
+        select(Board.source, Board.token, Board.status, Board.name, Board.discovered_in).order_by(Board.source, Board.token)
+    )
+    return list(map(tuple, rows))
+
+
+async def test_discovery_puts_every_board_that_answers_on_kansei_with_its_crawl(session, web, boards_kansei_has):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        await discover.discover(session, client, crawls=2, dry_run=False)
+
+    assert boards_on_kansei(session) == [
+        ("ashby", "ashco", "active", None, "CC-MAIN-2026-43"),
+        ("ashby", "goneco", "active", None, None),
+        ("greenhouse", "acme", "active", None, "CC-MAIN-2026-47"),
+        ("greenhouse", "embedco", "active", None, "CC-MAIN-2026-47"),
+        ("greenhouse", "stripe", "active", "Stripe", None),
+        ("hrmos", "hrco", "active", None, "CC-MAIN-2026-47"),
+        ("hrmos", "hrco2", "active", None, "CC-MAIN-2026-43"),
+        ("lever", "leverco", "active", None, "CC-MAIN-2026-47"),
+        ("lever", "olderco", "active", None, "CC-MAIN-2026-43"),
+        ("lever", "removedco", "removed", None, None),
+    ]
+    assert session.scalars(select(Crawl.id)).all() == ["CC-MAIN-2026-47"]
+
+
+async def test_a_later_run_reads_only_the_crawls_not_read_in_full(session, web, boards_kansei_has):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        await discover.discover(session, client, crawls=2, dry_run=False)
+        web.requested.clear()
+        report = await discover.discover(session, client, crawls=2, dry_run=False)
+
+    assert {url.split("?")[0] for url in web.requested} == {
+        f"https://{INDEX}/collinfo.json",
+        f"https://{INDEX}/CC-MAIN-2026-43-index",
+    }
+    assert (report.crawls_read_before, report.crawls_read, report.crawls_incomplete) == (
+        ["CC-MAIN-2026-47"], [], ["CC-MAIN-2026-43"]
+    )
+
+
+async def test_a_run_with_no_unread_crawl_makes_one_request(session, web, boards_kansei_has):
+    session.add_all([Crawl(id="CC-MAIN-2026-47"), Crawl(id="CC-MAIN-2026-43")])
+    session.commit()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        await discover.discover(session, client, crawls=2, dry_run=False)
+
+    assert (web.requested, web.ats.requested) == ([f"https://{INDEX}/collinfo.json"], [])
+
+
+async def test_a_gone_board_that_answers_comes_back(session, web, boards_kansei_has):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        report = await discover.discover(session, client, crawls=2, dry_run=False)
+
+    gone_co = session.execute(
+        select(Board.status, Board.failing_since, Board.discovered_in).where(Board.token == "goneco")
+    ).one()
+    assert tuple(gone_co) == ("active", None, None)
+    assert report.sources["ashby"] == SourceReport(found=2, probed=2, answered=2, added=1, brought_back=1)
