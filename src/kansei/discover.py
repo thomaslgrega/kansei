@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from sqlalchemy import select, update
+from sqlalchemy import Row, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -39,7 +39,7 @@ class SourceReport:
     answered: int = 0
     with_candidates: int = 0
     candidates: int = 0
-    added: int = 0
+    discovered: int = 0
     brought_back: int = 0
 
 
@@ -101,7 +101,7 @@ def board_of(url: str) -> tuple[str, str] | None:
         return None
 
 
-class Found(NamedTuple):
+class FoundBoard(NamedTuple):
     source: str
     token: str
     crawl: str
@@ -111,47 +111,44 @@ class Found(NamedTuple):
         return (self.source, self.token.lower())
 
 
-def distinct_boards(urls: list[tuple[str, str]]) -> list[Found]:
-    """Turn (crawl, url) pairs, newest crawl first, into boards, each in the first casing and crawl seen."""
-    boards: dict[tuple[str, str], Found] = {}
-    for crawl, url in urls:
+def distinct_boards(crawl: str, urls: list[str]) -> list[FoundBoard]:
+    boards: dict[tuple[str, str], FoundBoard] = {}
+    for url in urls:
         board = board_of(url)
         if board is not None:
-            found = Found(*board, crawl)
+            found = FoundBoard(*board, crawl)
             boards.setdefault(found.key, found)
     return list(boards.values())
 
 
-def boards_on_kansei(session: Session) -> dict[tuple[str, str], Board]:
-    """Every board, removed and gone ones too, by source and lowercased token."""
+def known_boards(session: Session) -> dict[tuple[str, str], Row]:
+    """Every board kansei has, removed and gone ones too, by source and lowercased token."""
     boards = session.execute(select(Board.id, Board.source, Board.token, Board.status))
     return {(board.source, board.token.lower()): board for board in boards}
 
 
-def save(session: Session, answered: list[Found], crawls_read: list[str], report: Report) -> None:
+def put_on_kansei(session: Session, answered: list[FoundBoard], report: Report) -> None:
+    """Discover the new boards that answered and bring back the gone ones."""
     # Read again, since users may have added boards while the probes ran.
-    on_kansei = boards_on_kansei(session)
-    new = [found for found in answered if found.key not in on_kansei]
+    known = known_boards(session)
+    new = [found for found in answered if found.key not in known]
     if new:
-        added = session.scalars(
+        discovered = session.scalars(
             insert(Board).on_conflict_do_nothing().returning(Board.source),
             [{"source": found.source, "token": found.token, "discovered_in": found.crawl} for found in new],
         )
-        for source in added:
-            report.sources[source].added += 1
-    known = [on_kansei[found.key].id for found in answered if found.key in on_kansei]
-    if known:
-        back = session.scalars(
+        for source in discovered:
+            report.sources[source].discovered += 1
+    known_ids = [known[found.key].id for found in answered if found.key in known]
+    if known_ids:
+        brought_back = session.scalars(
             update(Board)
-            .where(Board.id.in_(known), Board.status == "gone")
+            .where(Board.id.in_(known_ids), Board.status == "gone")
             .values(status="active", failing_since=None)
             .returning(Board.source)
         )
-        for source in back:
+        for source in brought_back:
             report.sources[source].brought_back += 1
-    if crawls_read:
-        session.execute(insert(Crawl).on_conflict_do_nothing(), [{"id": crawl} for crawl in crawls_read])
-    session.commit()
 
 
 async def hrmos_listing(client: httpx.AsyncClient, token: str) -> list[JobPosting] | None:
@@ -182,45 +179,55 @@ async def probe(client: httpx.AsyncClient, limit: asyncio.Semaphore, source: str
         return await board_jobs(client, source, token)
 
 
+async def probe_new(
+    session: Session, client: httpx.AsyncClient, found: list[FoundBoard], report: Report
+) -> list[FoundBoard]:
+    """Probe the boards kansei doesn't have, and gone ones, and return those that answered."""
+    known = known_boards(session)
+    # Ends the read, so the long probe holds no lock on boards.
+    session.rollback()
+    # A gone board is probed again, so that it can come back.
+    to_probe = [board for board in found if board.key not in known or known[board.key].status == "gone"]
+    limit = asyncio.Semaphore(settings.board_concurrency)
+    results = await asyncio.gather(*(probe(client, limit, board.source, board.token) for board in to_probe))
+
+    for board in found:
+        report.sources[board.source].found += 1
+    answered = []
+    for board, jobs in zip(to_probe, results, strict=True):
+        counts = report.sources[board.source]
+        counts.probed += 1
+        if jobs is None:
+            continue
+        answered.append(board)
+        candidates = sum(is_candidate(job) for job in jobs)
+        counts.answered += 1
+        counts.with_candidates += candidates > 0
+        counts.candidates += candidates
+    return answered
+
+
 async def discover(session: Session, client: httpx.AsyncClient, crawls: int, dry_run: bool) -> Report:
     report = Report()
     collections = (await index_get(client, COLLECTIONS)).raise_for_status().json()[:crawls]
     read_before = set(session.scalars(select(Crawl.id)))
     session.rollback()
     report.crawls_read_before = [collection["id"] for collection in collections if collection["id"] in read_before]
-    unread = [collection for collection in collections if collection["id"] not in read_before]
-    if not unread:
-        return report
 
-    urls: list[tuple[str, str]] = []
-    for collection in unread:
-        crawl_found, complete = await crawl_urls(client, collection["cdx-api"])
-        urls += [(collection["id"], url) for url in crawl_found]
-        (report.crawls_read if complete else report.crawls_incomplete).append(collection["id"])
-
-    found = distinct_boards(urls)
-    on_kansei = boards_on_kansei(session)
-    # Ends the read, so the long probe holds no lock on boards.
-    session.rollback()
-    # A gone board is probed again, so that it can come back.
-    to_probe = [board for board in found if board.key not in on_kansei or on_kansei[board.key].status == "gone"]
-    limit = asyncio.Semaphore(settings.board_concurrency)
-    results = await asyncio.gather(*(probe(client, limit, board.source, board.token) for board in to_probe))
-
-    for board in found:
-        report.sources[board.source].found += 1
-    for board, jobs in zip(to_probe, results, strict=True):
-        counts = report.sources[board.source]
-        counts.probed += 1
-        if jobs is None:
-            continue
-        candidates = sum(is_candidate(job) for job in jobs)
-        counts.answered += 1
-        counts.with_candidates += candidates > 0
-        counts.candidates += candidates
-    if not dry_run:
-        answered = [board for board, jobs in zip(to_probe, results, strict=True) if jobs is not None]
-        save(session, answered, report.crawls_read, report)
+    seen: set[tuple[str, str]] = set()
+    # Newest first, each crawl saved as it's done, so a run cut short keeps the crawls it finished.
+    for collection in (collection for collection in collections if collection["id"] not in read_before):
+        crawl = collection["id"]
+        urls, complete = await crawl_urls(client, collection["cdx-api"])
+        (report.crawls_read if complete else report.crawls_incomplete).append(crawl)
+        found = [board for board in distinct_boards(crawl, urls) if board.key not in seen]
+        seen.update(board.key for board in found)
+        answered = await probe_new(session, client, found, report)
+        if not dry_run:
+            put_on_kansei(session, answered, report)
+            if complete:
+                session.add(Crawl(id=crawl))
+            session.commit()
     return report
 
 
@@ -234,7 +241,7 @@ def show(report: Report, dry_run: bool) -> None:
         print(
             f"{source}: {counts.found} tokens found, {counts.probed} probed, {counts.answered} answered, "
             f"{counts.with_candidates} boards with candidates, {counts.candidates} candidates"
-            + ("" if dry_run else f", {counts.added} added, {counts.brought_back} brought back")
+            + ("" if dry_run else f", {counts.discovered} discovered, {counts.brought_back} brought back")
         )
 
 

@@ -47,12 +47,19 @@ def lever_jobs(*jobs: tuple[str, str]) -> httpx.Response:
     ])
 
 
+def index_request(request: httpx.URL) -> tuple[str, str | None, str | None]:
+    if request.path == "/collinfo.json":
+        return ("collinfo.json", None, None)
+    page = "count" if request.params.get("showNumPages") == "true" else request.params["page"]
+    return (request.path.removeprefix("/").removesuffix("-index"), request.params["url"].removesuffix("/*"), page)
+
+
 class FakeWeb:
     def __init__(self, ats) -> None:
         # Each key serves its responses in turn, repeating the last.
         self.index: dict[tuple[str, str, str], list[httpx.Response]] = {}
         self.ats = ats
-        self.requested: list[str] = []
+        self.requested: list[tuple[str, str | None, str | None]] = []
 
     def serve_crawl(self, crawl: str, prefix: str, *page_responses: httpx.Response | list[httpx.Response]) -> None:
         self.index[(crawl, prefix, "count")] = [pages(len(page_responses))]
@@ -62,16 +69,14 @@ class FakeWeb:
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host != INDEX:
             return self.ats.handle(request)
-        self.requested.append(str(request.url))
+        key = index_request(request.url)
+        self.requested.append(key)
         if request.url.path == "/collinfo.json":
             return httpx.Response(200, json=[
                 {"id": crawl, "cdx-api": f"https://{INDEX}/{crawl}-index"}
                 for crawl in ["CC-MAIN-2026-47", "CC-MAIN-2026-43", "CC-MAIN-2026-39"]
             ])
-        params = request.url.params
-        page = "count" if params.get("showNumPages") == "true" else params["page"]
-        key = (request.url.path.removeprefix("/").removesuffix("-index"), params["url"].removesuffix("/*"), page)
-        responses = self.index.get(key, [pages(0)] if page == "count" else [httpx.Response(404)])
+        responses = self.index.get(key, [pages(0)] if key[2] == "count" else [httpx.Response(404)])
         return responses.pop(0) if len(responses) > 1 else responses[0]
 
 
@@ -169,7 +174,7 @@ async def test_a_dry_run_leaves_the_database_unchanged(session, web, boards_kans
     assert snapshot(session) == before
 
 
-def boards_on_kansei(session) -> list[tuple]:
+def all_boards(session) -> list[tuple]:
     rows = session.execute(
         select(Board.source, Board.token, Board.status, Board.name, Board.discovered_in).order_by(Board.source, Board.token)
     )
@@ -180,7 +185,7 @@ async def test_discovery_puts_every_board_that_answers_on_kansei_with_its_crawl(
     async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
         await discover.discover(session, client, crawls=2, dry_run=False)
 
-    assert boards_on_kansei(session) == [
+    assert all_boards(session) == [
         ("ashby", "ashco", "active", None, "CC-MAIN-2026-43"),
         ("ashby", "goneco", "active", None, None),
         ("greenhouse", "acme", "active", None, "CC-MAIN-2026-47"),
@@ -201,10 +206,12 @@ async def test_a_later_run_reads_only_the_crawls_not_read_in_full(session, web, 
         web.requested.clear()
         report = await discover.discover(session, client, crawls=2, dry_run=False)
 
-    assert {url.split("?")[0] for url in web.requested} == {
-        f"https://{INDEX}/collinfo.json",
-        f"https://{INDEX}/CC-MAIN-2026-43-index",
-    }
+    assert web.requested == [
+        ("collinfo.json", None, None),
+        *[("CC-MAIN-2026-43", "boards.greenhouse.io", page) for page in ["count", "0", "0", "0"]],
+        ("CC-MAIN-2026-43", "job-boards.greenhouse.io", "count"),
+        *[("CC-MAIN-2026-43", prefix, page) for prefix in ["jobs.lever.co", "jobs.ashbyhq.com", "hrmos.co/pages"] for page in ["count", "0"]],
+    ]
     assert (report.crawls_read_before, report.crawls_read, report.crawls_incomplete) == (
         ["CC-MAIN-2026-47"], [], ["CC-MAIN-2026-43"]
     )
@@ -217,7 +224,7 @@ async def test_a_run_with_no_unread_crawl_makes_one_request(session, web, boards
     async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
         await discover.discover(session, client, crawls=2, dry_run=False)
 
-    assert (web.requested, web.ats.requested) == ([f"https://{INDEX}/collinfo.json"], [])
+    assert (web.requested, web.ats.requested) == ([("collinfo.json", None, None)], [])
 
 
 async def test_a_gone_board_that_answers_comes_back(session, web, boards_kansei_has):
@@ -228,4 +235,4 @@ async def test_a_gone_board_that_answers_comes_back(session, web, boards_kansei_
         select(Board.status, Board.failing_since, Board.discovered_in).where(Board.token == "goneco")
     ).one()
     assert tuple(gone_co) == ("active", None, None)
-    assert report.sources["ashby"] == SourceReport(found=2, probed=2, answered=2, added=1, brought_back=1)
+    assert report.sources["ashby"] == SourceReport(found=2, probed=2, answered=2, discovered=1, brought_back=1)

@@ -8,6 +8,12 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
+# Deploying a job that doesn't exist creates it without its service account, secret and Cloud SQL connection.
+if ! gcloud run jobs describe discover --format='value(name)' >/dev/null 2>&1; then
+  echo "Create the discover job first, with its service account, DATABASE_URL secret and Cloud SQL instance." >&2
+  exit 1
+fi
+
 project=$(gcloud config get-value project)
 commit=$(git rev-parse --short HEAD)
 image="asia-northeast1-docker.pkg.dev/$project/kansei/kansei:$commit"
