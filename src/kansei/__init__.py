@@ -60,6 +60,9 @@ def is_candidate(posting: JobPosting | Posting) -> bool:
     return bool(engineering and reachable)
 
 
+GONE_AFTER = timedelta(days=7)
+
+
 def not_since_a_day(column: InstrumentedAttribute[datetime | None], now: datetime) -> ColumnElement[bool]:
     return or_(column.is_(None), column <= now - timedelta(hours=24))
 
@@ -78,9 +81,26 @@ def boards_to_fetch(session: Session, now: datetime) -> list[str]:
     return [f"{board.source}:{board.token}" for board in boards]
 
 
-def record_reads(session: Session, boards: list[str], now: datetime) -> None:
-    pairs = [tuple(board.split(":", 1)) for board in boards]
-    session.execute(update(Board).where(tuple_(Board.source, Board.token).in_(pairs)).values(last_read_at=now))
+def board_in(boards: Iterable[str]) -> ColumnElement[bool]:
+    return tuple_(Board.source, Board.token).in_([tuple(board.split(":", 1)) for board in boards])
+
+
+def record_reads(session: Session, results: dict[str, list[dict] | Exception], now: datetime) -> list[str]:
+    """Stamp the boards read and track their failed reads; return the boards that went gone."""
+    failed = [board for board, result in results.items() if isinstance(result, Exception)]
+    succeeded = [board for board, result in results.items() if not isinstance(result, Exception)]
+    session.execute(update(Board).where(board_in(results)).values(last_read_at=now))
+    session.execute(update(Board).where(board_in(succeeded)).values(failing_since=None))
+    session.execute(
+        update(Board).where(board_in(failed)).values(failing_since=func.coalesce(Board.failing_since, now))
+    )
+    gone = session.execute(
+        update(Board)
+        .where(board_in(failed), Board.status == "active", Board.failing_since <= now - GONE_AFTER)
+        .values(status="gone")
+        .returning(Board.id, Board.source, Board.token)
+    )
+    return [f"{source}:{token}" for _, source, token in sorted(gone)]
 
 
 def unnamed_boards(session: Session, now: datetime) -> list[Board]:
@@ -335,13 +355,15 @@ async def amain() -> None:
     candidates = [job for job in postings if is_candidate(job)]
 
     with Session(engine) as session, session.begin():
-        record_reads(session, to_fetch, now)
+        gone = record_reads(session, results, now)
         ids = save_postings(session, candidates, datetime.now(UTC))
 
     total = total_passed + total_failed
     print(f"{total} jobs from {len(boards)}/{len(results)} boards in {elapsed:.2f}s")
     for token, exc in failed.items():
         print(f"  skipped {token}: {type(exc).__name__}")
+    for board in gone:
+        print(f"  gone {board}: every read failed for {GONE_AFTER.days} days")
     print(f"{total_passed} validated, {total_failed} invalid")
 
     texts = dict(zip((str(job.url) for job in candidates), await fetch_texts(candidates)))
