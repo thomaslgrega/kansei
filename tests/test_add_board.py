@@ -1,11 +1,16 @@
 import asyncio
 import json
+import threading
+import time
+from datetime import UTC, datetime
 
 import httpx
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, text, update
+from sqlalchemy.orm import Session
 
-from kansei.db import Board, User
+from kansei.api import FetchedBoard, add_board, probe_hit
+from kansei.db import Board, User, engine
 from kansei.sources import (
     ASHBY_BOARD,
     ASHBY_GRAPHQL,
@@ -656,3 +661,97 @@ def test_adding_a_token_with_illegal_characters_is_refused_without_a_request(cli
 
     assert response.status_code == 422
     assert ats.requested == []
+
+
+def test_probing_a_board_not_on_kansei_adds_it_with_its_adder_name_and_logo(client, session, log_in_as, ats):
+    serve_greenhouse_board(ats)
+    serve_greenhouse_logo(ats)
+    log_in_as("ada@example.com")
+
+    response = client.get("/api/probe", params={"q": "https://job-boards.greenhouse.io/kansei-test"})
+
+    ada = session.scalar(select(User.id).where(User.email == "ada@example.com"))
+    assert [(hit["state"], hit["following"]) for hit in response.json()["hits"]] == [("not_on_kansei", False)]
+    assert session.execute(
+        select(Board.source, Board.token, Board.name, Board.logo_url, Board.status, Board.added_by)
+        .where(Board.token.ilike("kansei-test"))
+    ).all() == [("greenhouse", "kansei-test", "Kansei Test K.K.", FETCHED_LOGO, "active", ada)]
+
+
+FAILING_SINCE = datetime(2026, 11, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("status", "state", "after"), [
+    ("gone", "on_kansei", ("active", None)),
+    ("removed", "removed", ("removed", FAILING_SINCE)),
+])
+def test_probing_brings_a_gone_board_back_and_leaves_a_removed_one_removed(
+    client, session, log_in_as, ats, status, state, after
+):
+    serve_greenhouse_board(ats)
+    session.add(Board(source="greenhouse", token="kansei-test", name="Kansei Test K.K.", status=status, failing_since=FAILING_SINCE))
+    session.flush()
+    log_in_as("ada@example.com")
+
+    response = client.get("/api/probe", params={"q": "https://job-boards.greenhouse.io/kansei-test"})
+
+    assert [(hit["state"], hit["following"]) for hit in response.json()["hits"]] == [(state, False)]
+    assert session.execute(
+        select(Board.status, Board.failing_since, Board.added_by).where(Board.token.ilike("kansei-test"))
+    ).all() == [(*after, None)]
+
+
+def test_following_a_board_after_probing_it_follows_the_board_the_probe_added(client, session, log_in_as, ats):
+    serve_greenhouse_board(ats)
+    serve_greenhouse_logo(ats)
+    log_in_as("ada@example.com")
+    client.get("/api/probe", params={"q": "https://job-boards.greenhouse.io/kansei-test"})
+
+    response = client.post("/api/me/follows", json={"source": "greenhouse", "token": "kansei-test"})
+    probed_again = client.get("/api/probe", params={"q": "https://job-boards.greenhouse.io/kansei-test"})
+
+    followed = {"source": "greenhouse", "token": "kansei-test", "company": "Kansei Test K.K.", "logo_url": FETCHED_LOGO}
+    assert (response.status_code, response.json()) == (201, followed)
+    assert client.get("/api/me/follows").json() == [followed]
+    assert [(hit["state"], hit["following"]) for hit in probed_again.json()["hits"]] == [("on_kansei", True)]
+    assert session.scalars(select(Board.token).where(Board.token.ilike("kansei-test"))).all() == ["kansei-test"]
+
+
+def wait_until_a_query_waits_on_a_lock() -> None:
+    with engine.connect() as watcher:
+        for _ in range(200):
+            if watcher.scalar(text(
+                "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and query like 'INSERT INTO boards%'"
+            )):
+                return
+            time.sleep(0.01)
+    raise AssertionError("no query waited on a lock")
+
+
+def test_two_lookups_adding_the_same_board_at_once_leave_one_board():
+    fetched = FetchedBoard(jobs=[], name="Kansei Test K.K.", logo=None)
+    with Session(engine) as first, Session(engine) as second:
+        users = [User(email=f"{name}@race.example.com", password_hash="not a real hash") for name in ("ada", "bob")]
+        first.add_all(users)
+        first.commit()
+        ada, bob = (user.id for user in users)
+        try:
+            add_board(first, ada, "greenhouse", "kansei-race", fetched)
+            hits = []
+            second_lookup = threading.Thread(
+                target=lambda: hits.append(probe_hit(second, bob, "greenhouse", "kansei-race", fetched))
+            )
+            second_lookup.start()
+            wait_until_a_query_waits_on_a_lock()
+            first.commit()
+            second_lookup.join(timeout=5)
+
+            assert [(hit.state, hit.following) for hit in hits] == [("not_on_kansei", False)]
+            assert first.execute(
+                select(Board.token, Board.added_by).where(Board.token.ilike("kansei-race"))
+            ).all() == [("kansei-race", ada)]
+        finally:
+            first.rollback()
+            first.execute(delete(Board).where(Board.token == "kansei-race"))
+            first.execute(delete(User).where(User.id.in_([ada, bob])))
+            first.commit()
