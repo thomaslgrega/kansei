@@ -34,7 +34,7 @@ INDEX_TIMEOUT = httpx.Timeout(120, pool=None)
 @dataclass
 class SourceReport:
     found: int = 0
-    unknown: int = 0
+    probed: int = 0
     answered: int = 0
     with_candidates: int = 0
     candidates: int = 0
@@ -146,18 +146,22 @@ async def discover(session: Session, client: httpx.AsyncClient, crawls: int, dry
         (report.crawls_read if complete else report.crawls_incomplete).append(collection["id"])
 
     found = distinct_boards(urls)
-    known = {tuple(row) for row in session.execute(select(Board.source, func.lower(Board.token)))}
+    # A gone board is probed again, so that it can come back.
+    known = {
+        tuple(row)
+        for row in session.execute(select(Board.source, func.lower(Board.token)).where(Board.status != "gone"))
+    }
     # Ends the read, so the long probe holds no lock on boards.
     session.rollback()
-    unknown = [(source, token) for source, token in found if (source, token.lower()) not in known]
+    to_probe = [(source, token) for source, token in found if (source, token.lower()) not in known]
     limit = asyncio.Semaphore(settings.board_concurrency)
-    results = await asyncio.gather(*(probe(client, limit, source, token) for source, token in unknown))
+    results = await asyncio.gather(*(probe(client, limit, source, token) for source, token in to_probe))
 
     for source, _ in found:
         report.sources[source].found += 1
-    for (source, _), jobs in zip(unknown, results, strict=True):
+    for (source, _), jobs in zip(to_probe, results, strict=True):
         counts = report.sources[source]
-        counts.unknown += 1
+        counts.probed += 1
         if jobs is None:
             continue
         candidates = sum(is_candidate(job) for job in jobs)
@@ -173,7 +177,7 @@ def show(report: Report) -> None:
         print(f"  incomplete {crawl}: an index page kept failing, so the rest of its host was skipped")
     for source, counts in report.sources.items():
         print(
-            f"{source}: {counts.found} tokens found, {counts.unknown} unknown to kansei, {counts.answered} answered, "
+            f"{source}: {counts.found} tokens found, {counts.probed} probed, {counts.answered} answered, "
             f"{counts.with_candidates} boards with candidates, {counts.candidates} candidates"
         )
 

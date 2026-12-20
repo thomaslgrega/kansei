@@ -95,7 +95,7 @@ def web(monkeypatch, ats):
     web.serve_crawl("CC-MAIN-2026-47", "jobs.ashbyhq.com", httpx.Response(404))
     web.serve_crawl("CC-MAIN-2026-47", "hrmos.co/pages", lines("https://hrmos.co/pages/hrco/jobs/1"))
     web.serve_crawl("CC-MAIN-2026-43", "jobs.lever.co", lines("https://jobs.lever.co/LeverCo/c", "https://jobs.lever.co/olderco"))
-    web.serve_crawl("CC-MAIN-2026-43", "jobs.ashbyhq.com", lines("https://jobs.ashbyhq.com/ashco/d"))
+    web.serve_crawl("CC-MAIN-2026-43", "jobs.ashbyhq.com", lines("https://jobs.ashbyhq.com/ashco/d", "https://jobs.ashbyhq.com/GoneCo"))
     web.serve_crawl("CC-MAIN-2026-43", "boards.greenhouse.io", [httpx.Response(503)])
     web.serve_crawl("CC-MAIN-2026-43", "hrmos.co/pages", lines("https://hrmos.co/pages/hrco2/jobs/5"))
     web.serve_crawl("CC-MAIN-2026-39", "jobs.lever.co", lines("https://jobs.lever.co/tooold"))
@@ -110,6 +110,7 @@ def web(monkeypatch, ats):
     web.ats.pages[LEVER_BOARD.format(token="olderco")] = lever_jobs(("Platform Engineer", "Osaka"))
     web.ats.pages[LEVER_BOARD.format(token="tooold")] = lever_jobs(("Platform Engineer", "Osaka"))
     web.ats.pages[ASHBY_BOARD.format(token="ashco")] = httpx.Response(200, json={"jobs": []})
+    web.ats.pages[ASHBY_BOARD.format(token="GoneCo")] = httpx.Response(200, json={"jobs": []})
     web.ats.pages[HRMOS_BOARD.format(token="hrco")] = httpx.Response(200, text=(
         '<a href="/pages/hrco/jobs/1"><h2>バックエンドエンジニア</h2></a>'
         '<a href="/pages/hrco/jobs/2"><h2>営業</h2></a>'
@@ -124,6 +125,7 @@ def boards_kansei_has(session):
     session.add_all([
         Board(source="greenhouse", token="stripe", name="Stripe"),
         Board(source="lever", token="removedco", status="removed"),
+        Board(source="ashby", token="goneco", status="gone"),
     ])
     session.commit()
 
@@ -136,10 +138,10 @@ async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boa
         crawls_read=["CC-MAIN-2026-47"],
         crawls_incomplete=["CC-MAIN-2026-43"],
         sources={
-            "greenhouse": SourceReport(found=3, unknown=2, answered=2, with_candidates=1, candidates=2),
-            "lever": SourceReport(found=4, unknown=3, answered=2, with_candidates=2, candidates=2),
-            "ashby": SourceReport(found=1, unknown=1, answered=1, with_candidates=0, candidates=0),
-            "hrmos": SourceReport(found=2, unknown=2, answered=2, with_candidates=1, candidates=1),
+            "greenhouse": SourceReport(found=3, probed=2, answered=2, with_candidates=1, candidates=2),
+            "lever": SourceReport(found=4, probed=3, answered=2, with_candidates=2, candidates=2),
+            "ashby": SourceReport(found=2, probed=2, answered=2, with_candidates=0, candidates=0),
+            "hrmos": SourceReport(found=2, probed=2, answered=2, with_candidates=1, candidates=1),
         },
     )
 
