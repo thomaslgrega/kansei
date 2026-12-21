@@ -1,6 +1,10 @@
 import argparse
 import asyncio
+import gzip
 import json
+import zlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
@@ -27,9 +31,18 @@ from kansei.sources import (
 )
 
 COLLECTIONS = "https://index.commoncrawl.org/collinfo.json"
-PREFIXES = ["boards.greenhouse.io", "job-boards.greenhouse.io", "jobs.lever.co", "jobs.ashbyhq.com", "hrmos.co/pages"]
+INDEXES = "https://data.commoncrawl.org/cc-index/collections/{crawl}/indexes/{file}"
+# Each host's SURT prefix, the form the index files sort by.
+PREFIXES = {
+    "boards.greenhouse.io": "io,greenhouse,boards)/",
+    "job-boards.greenhouse.io": "io,greenhouse,job-boards)/",
+    "jobs.lever.co": "co,lever,jobs)/",
+    "jobs.ashbyhq.com": "com,ashbyhq,jobs)/",
+    "hrmos.co/pages": "co,hrmos)/pages",
+}
 RETRY_DELAYS = (5, 20, 60, 120)
-INDEX_TIMEOUT = httpx.Timeout(120, pool=None)
+COMMON_CRAWL_TIMEOUT = httpx.Timeout(120, pool=None)
+READ_ERRORS = (httpx.HTTPError, OSError, EOFError, zlib.error, ValueError, KeyError, TypeError)
 
 
 @dataclass
@@ -47,51 +60,93 @@ class SourceReport:
 class Report:
     crawls_read_before: list[str] = field(default_factory=list)
     crawls_read: list[str] = field(default_factory=list)
-    crawls_incomplete: list[str] = field(default_factory=list)
+    # Each crawl not read in full, with the hosts, or its cluster.idx, that failed.
+    crawls_incomplete: dict[str, list[str]] = field(default_factory=dict)
     sources: dict[str, SourceReport] = field(default_factory=lambda: {source: SourceReport() for source in SOURCES})
 
 
-async def index_get(client: httpx.AsyncClient, url: str, params: dict[str, str] | None = None) -> httpx.Response:
-    for delay in RETRY_DELAYS:
-        response = await client.get(url, params=params, timeout=INDEX_TIMEOUT)
-        if response.status_code not in {503, 504}:
-            return response
+@asynccontextmanager
+async def common_crawl_get(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str] | None = None
+) -> AsyncIterator[httpx.Response]:
+    for delay in (*RETRY_DELAYS, None):
+        async with client.stream("GET", url, headers=headers, timeout=COMMON_CRAWL_TIMEOUT) as response:
+            if response.status_code not in {503, 504} or delay is None:
+                yield response.raise_for_status()
+                return
         await asyncio.sleep(delay)
-    return await client.get(url, params=params, timeout=INDEX_TIMEOUT)
 
 
-async def index_lines(client: httpx.AsyncClient, api: str, params: dict[str, str]) -> list[str]:
-    response = await index_get(client, api, params)
-    # The index answers 404 when a host has no captures.
-    if response.status_code == 404:
-        return []
-    response.raise_for_status()
-    return response.text.splitlines()
+class Block(NamedTuple):
+    """A byte range of one cdx file: one gzip member, or a run of them."""
+
+    file: str
+    offset: int
+    length: int
 
 
-async def prefix_urls(client: httpx.AsyncClient, api: str, prefix: str, urls: list[str]) -> None:
-    query = {"url": f"{prefix}/*", "output": "json", "fl": "url"}
-    count = await index_lines(client, api, {**query, "showNumPages": "true"})
-    pages = json.loads(count[0])["pages"] if count else 0
-    for page in range(pages):
-        lines = await index_lines(client, api, {**query, "page": str(page)})
-        urls += [json.loads(line)["url"] for line in lines if line.strip()]
+async def prefix_blocks(client: httpx.AsyncClient, crawl: str) -> dict[str, list[Block]]:
+    """The blocks of the crawl's index that can hold each host's lines, read from its cluster.idx."""
+    blocks: dict[str, list[Block]] = {host: [] for host in PREFIXES}
+    async with common_crawl_get(client, INDEXES.format(crawl=crawl, file="cluster.idx")) as response:
+        async for line in response.aiter_lines():
+            if not line:
+                continue
+            key_and_time, file, offset, length, _ = line.split("\t")
+            key = key_and_time.split(" ", 1)[0]
+            block = Block(file, int(offset), int(length))
+            for host, prefix in PREFIXES.items():
+                # A host's lines can start in the last block whose first key sorts before its prefix.
+                if key < prefix:
+                    blocks[host] = [block]
+                elif key.startswith(prefix):
+                    blocks[host].append(block)
+    return blocks
 
 
-async def crawl_urls(client: httpx.AsyncClient, api: str) -> tuple[list[str], bool]:
+def ranges(blocks: list[Block]) -> list[Block]:
+    joined: list[Block] = []
+    for block in blocks:
+        if joined and joined[-1].file == block.file and joined[-1].offset + joined[-1].length == block.offset:
+            joined[-1] = joined[-1]._replace(length=joined[-1].length + block.length)
+        else:
+            joined.append(block)
+    return joined
+
+
+async def block_urls(client: httpx.AsyncClient, crawl: str, block: Block, prefix: str) -> list[str]:
+    byte_range = {"Range": f"bytes={block.offset}-{block.offset + block.length - 1}"}
+    async with common_crawl_get(client, INDEXES.format(crawl=crawl, file=block.file), byte_range) as response:
+        lines = gzip.decompress(await response.aread()).decode().splitlines()
+    urls = []
+    for line in lines:
+        key, _, capture = line.split(" ", 2)
+        if key.startswith(prefix):
+            urls.append(json.loads(capture)["url"])
+    return urls
+
+
+async def crawl_urls(client: httpx.AsyncClient, crawl: str) -> tuple[list[str], list[str]]:
+    try:
+        blocks = await prefix_blocks(client, crawl)
+    except READ_ERRORS:
+        return [], ["cluster.idx"]
     urls: list[str] = []
-    complete = True
-    for prefix in PREFIXES:
+    failed = []
+    for host, prefix in PREFIXES.items():
         try:
-            await prefix_urls(client, api, prefix, urls)
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            # Skips the rest of this host only, keeping the pages it read.
-            complete = False
-    return urls, complete
+            for block in ranges(blocks[host]):
+                urls += await block_urls(client, crawl, block, prefix)
+        except READ_ERRORS:
+            # Skips the rest of this host only, keeping the blocks it read.
+            failed.append(host)
+    return urls, failed
 
 
 def board_of(url: str) -> tuple[str, str] | None:
     parts = urlsplit(url)
+    if parts.path == "/robots.txt":
+        return None
     if BOARD_HOSTS.get(parts.hostname or "") == "greenhouse" and parts.path.startswith("/embed/"):
         token = parse_qs(parts.query).get("for", [""])[0]
         return ("greenhouse", token) if SLUG.fullmatch(token) else None
@@ -209,7 +264,8 @@ async def probe_new(
 
 async def discover(session: Session, client: httpx.AsyncClient, crawls: int, dry_run: bool) -> Report:
     report = Report()
-    collections = (await index_get(client, COLLECTIONS)).raise_for_status().json()[:crawls]
+    async with common_crawl_get(client, COLLECTIONS) as response:
+        collections = json.loads(await response.aread())[:crawls]
     read_before = set(session.scalars(select(Crawl.id)))
     session.rollback()
     report.crawls_read_before = [collection["id"] for collection in collections if collection["id"] in read_before]
@@ -218,14 +274,17 @@ async def discover(session: Session, client: httpx.AsyncClient, crawls: int, dry
     # Newest first, each crawl saved as it's done, so a run cut short keeps the crawls it finished.
     for collection in (collection for collection in collections if collection["id"] not in read_before):
         crawl = collection["id"]
-        urls, complete = await crawl_urls(client, collection["cdx-api"])
-        (report.crawls_read if complete else report.crawls_incomplete).append(crawl)
+        urls, failed = await crawl_urls(client, crawl)
+        if failed:
+            report.crawls_incomplete[crawl] = failed
+        else:
+            report.crawls_read.append(crawl)
         found = [board for board in distinct_boards(crawl, urls) if board.key not in seen]
         seen.update(board.key for board in found)
         answered = await probe_new(session, client, found, report)
         if not dry_run:
             put_on_kansei(session, answered, report)
-            if complete:
+            if not failed:
                 session.add(Crawl(id=crawl))
             session.commit()
     return report
@@ -235,8 +294,8 @@ def show(report: Report, dry_run: bool) -> None:
     if report.crawls_read_before:
         print(f"skipped {len(report.crawls_read_before)} crawls read before: {', '.join(report.crawls_read_before)}")
     print(f"read {len(report.crawls_read)} crawls in full: {', '.join(report.crawls_read) or '(none)'}")
-    for crawl in report.crawls_incomplete:
-        print(f"  incomplete {crawl}: an index page kept failing, so the rest of its host was skipped")
+    for crawl, hosts in report.crawls_incomplete.items():
+        print(f"  incomplete {crawl}: reading {', '.join(hosts)} kept failing")
     for source, counts in report.sources.items():
         print(
             f"{source}: {counts.found} tokens found, {counts.probed} probed, {counts.answered} answered, "
@@ -252,7 +311,7 @@ async def amain(crawls: int, dry_run: bool) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="kansei-discover", description="Find boards in Common Crawl's URL index.")
+    parser = argparse.ArgumentParser(prog="kansei-discover", description="Find boards in Common Crawl's URL index files.")
     parser.add_argument("--dry-run", action="store_true", help="probe and report, writing nothing")
     parser.add_argument("--crawls", type=int, default=12, help="how many of the newest crawls to consider, reading those not read before (default 12)")
     args = parser.parse_args()
