@@ -1,4 +1,8 @@
+import gzip
+import json
 from datetime import UTC, datetime
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -10,14 +14,90 @@ from kansei.discover import Report, SourceReport
 from kansei.sources import ASHBY_BOARD, GREENHOUSE_BOARD, HRMOS_BOARD, LEVER_BOARD
 
 INDEX = "index.commoncrawl.org"
+DATA = "data.commoncrawl.org"
+CLUSTER = "cluster.idx"
 
 
-def lines(*urls: str) -> httpx.Response:
-    return httpx.Response(200, text="".join(f'{{"url": "{url}"}}\n' for url in urls))
+def surt(url: str) -> str:
+    parts = urlsplit(url)
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{','.join(reversed(parts.hostname.split('.')))}){parts.path or '/'}{query}".lower()
 
 
-def pages(count: int) -> httpx.Response:
-    return httpx.Response(200, json={"pages": count, "pageSize": 1, "blocks": count})
+def cdx_line(url: str) -> str:
+    return f"{surt(url)} 20261101000000 {json.dumps({'url': url, 'status': '200', 'mime': 'text/html'})}\n"
+
+
+class Block(NamedTuple):
+    file: str
+    start: int
+    end: int
+
+
+class FakeCrawl:
+    """A crawl's index files, built from the URLs in each block of each cdx file."""
+
+    def __init__(self, *files: list[list[str]]) -> None:
+        self.files: dict[str, bytes] = {}
+        self.blocks: list[Block] = []
+        cluster = []
+        for number, blocks in enumerate(files):
+            name = f"cdx-{number:05}.gz"
+            content = b""
+            for urls in blocks:
+                member = gzip.compress("".join(map(cdx_line, urls)).encode())
+                cluster.append(f"{surt(urls[0])} 20261101000000\t{name}\t{len(content)}\t{len(member)}\t{len(cluster) + 1}\n")
+                self.blocks.append(Block(name, len(content), len(content) + len(member) - 1))
+                content += member
+            self.files[name] = content
+        keys = [surt(url) for blocks in files for urls in blocks for url in urls]
+        assert keys == sorted(keys)
+        self.cluster = "".join(cluster)
+
+    def block_numbers(self, file: str, byte_range: str) -> list[int]:
+        start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+        numbers = [n for n, block in enumerate(self.blocks) if block.file == file and start <= block.start <= end]
+        assert numbers and self.blocks[numbers[0]].start == start and self.blocks[numbers[-1]].end == end
+        return numbers
+
+
+class FakeWeb:
+    def __init__(self, ats) -> None:
+        self.crawls: dict[str, FakeCrawl] = {}
+        # Each (crawl, block number or cluster.idx) answers these statuses in turn, repeating the last.
+        self.failures: dict[tuple[str, int | str], list[int]] = {}
+        self.ats = ats
+        self.requested: list[tuple] = []
+
+    def answer(self, key: tuple[str, int | str]) -> int:
+        statuses = self.failures.get(key, [206])
+        return statuses.pop(0) if len(statuses) > 1 else statuses[0]
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == INDEX:
+            self.requested.append((request.url.path,))
+            if request.url.path != "/collinfo.json":
+                return httpx.Response(404)
+            return httpx.Response(200, json=[
+                {"id": crawl, "cdx-api": f"https://{INDEX}/{crawl}-index"}
+                for crawl in ["CC-MAIN-2026-47", "CC-MAIN-2026-43", "CC-MAIN-2026-39"]
+            ])
+        if request.url.host != DATA:
+            return self.ats.handle(request)
+        *_, crawl, _, file = request.url.path.split("/")
+        fake = self.crawls[crawl]
+        if file == CLUSTER:
+            self.requested.append((crawl, CLUSTER))
+            status = self.answer((crawl, CLUSTER))
+            return httpx.Response(200, text=fake.cluster) if status == 206 else httpx.Response(status)
+        numbers = fake.block_numbers(file, request.headers["range"])
+        self.requested.append((crawl, file, numbers))
+        statuses = [self.answer((crawl, number)) for number in numbers]
+        failed = [status for status in statuses if status != 206]
+        if failed:
+            return httpx.Response(failed[0])
+        first, last = fake.blocks[numbers[0]], fake.blocks[numbers[-1]]
+        return httpx.Response(206, content=fake.files[file][first.start : last.end + 1])
 
 
 def greenhouse_jobs(*jobs: tuple[str, str]) -> httpx.Response:
@@ -47,67 +127,33 @@ def lever_jobs(*jobs: tuple[str, str]) -> httpx.Response:
     ])
 
 
-def index_request(request: httpx.URL) -> tuple[str, str | None, str | None]:
-    if request.path == "/collinfo.json":
-        return ("collinfo.json", None, None)
-    page = "count" if request.params.get("showNumPages") == "true" else request.params["page"]
-    return (request.path.removeprefix("/").removesuffix("-index"), request.params["url"].removesuffix("/*"), page)
-
-
-class FakeWeb:
-    def __init__(self, ats) -> None:
-        # Each key serves its responses in turn, repeating the last.
-        self.index: dict[tuple[str, str, str], list[httpx.Response]] = {}
-        self.ats = ats
-        self.requested: list[tuple[str, str | None, str | None]] = []
-
-    def serve_crawl(self, crawl: str, prefix: str, *page_responses: httpx.Response | list[httpx.Response]) -> None:
-        self.index[(crawl, prefix, "count")] = [pages(len(page_responses))]
-        for number, response in enumerate(page_responses):
-            self.index[(crawl, prefix, str(number))] = response if isinstance(response, list) else [response]
-
-    def handle(self, request: httpx.Request) -> httpx.Response:
-        if request.url.host != INDEX:
-            return self.ats.handle(request)
-        key = index_request(request.url)
-        self.requested.append(key)
-        if request.url.path == "/collinfo.json":
-            return httpx.Response(200, json=[
-                {"id": crawl, "cdx-api": f"https://{INDEX}/{crawl}-index"}
-                for crawl in ["CC-MAIN-2026-47", "CC-MAIN-2026-43", "CC-MAIN-2026-39"]
-            ])
-        responses = self.index.get(key, [pages(0)] if key[2] == "count" else [httpx.Response(404)])
-        return responses.pop(0) if len(responses) > 1 else responses[0]
-
-
 @pytest.fixture
 def web(monkeypatch, ats):
     monkeypatch.setattr(discover, "RETRY_DELAYS", (0, 0))
     web = FakeWeb(ats)
-    web.serve_crawl(
-        "CC-MAIN-2026-47",
-        "boards.greenhouse.io",
-        lines(
-            "https://boards.greenhouse.io/acme/jobs/1",
-            "https://boards.greenhouse.io/embed/job_board?for=embedco",
-            "https://boards.greenhouse.io/embed/job_app?token=123",
-            "https://boards.greenhouse.io/",
-        ),
-        [httpx.Response(504), lines("https://boards.greenhouse.io/Stripe/jobs/9")],
+    web.crawls["CC-MAIN-2026-47"] = FakeCrawl(
+        [
+            ["https://hrmos.co/about", "https://hrmos.co/pages/hrco/jobs/1"],
+            ["https://jobs.eu.lever.co/euleverco", "https://jobs.lever.co/deadco", "https://jobs.lever.co/leverco/b"],
+            ["https://jobs.lever.co/removedco/a", "https://jobs.lever.co/robots.txt", "https://lexmentor.co/", "https://ashbyhq.com/"],
+        ],
+        [
+            ["https://boards.greenhouse.io/", "https://boards.greenhouse.io/acme/jobs/1"],
+            ["https://boards.greenhouse.io/embed/job_app?token=123", "https://boards.greenhouse.io/embed/job_board?for=embedco"],
+            ["https://boards.greenhouse.io/Stripe/jobs/9", "https://job-boards.eu.greenhouse.io/euco/jobs/1"],
+            ["https://job-boards.greenhouse.io/Acme/jobs/2"],
+        ],
     )
-    web.serve_crawl("CC-MAIN-2026-47", "job-boards.greenhouse.io", lines("https://job-boards.greenhouse.io/Acme/jobs/2"))
-    web.serve_crawl(
-        "CC-MAIN-2026-47",
-        "jobs.lever.co",
-        lines("https://jobs.lever.co/removedco/a", "https://jobs.lever.co/deadco", "https://jobs.lever.co/leverco/b"),
-    )
-    web.serve_crawl("CC-MAIN-2026-47", "jobs.ashbyhq.com", httpx.Response(404))
-    web.serve_crawl("CC-MAIN-2026-47", "hrmos.co/pages", lines("https://hrmos.co/pages/hrco/jobs/1"))
-    web.serve_crawl("CC-MAIN-2026-43", "jobs.lever.co", lines("https://jobs.lever.co/LeverCo/c", "https://jobs.lever.co/olderco"))
-    web.serve_crawl("CC-MAIN-2026-43", "jobs.ashbyhq.com", lines("https://jobs.ashbyhq.com/ashco/d", "https://jobs.ashbyhq.com/GoneCo"))
-    web.serve_crawl("CC-MAIN-2026-43", "boards.greenhouse.io", [httpx.Response(503)])
-    web.serve_crawl("CC-MAIN-2026-43", "hrmos.co/pages", lines("https://hrmos.co/pages/hrco2/jobs/5"))
-    web.serve_crawl("CC-MAIN-2026-39", "jobs.lever.co", lines("https://jobs.lever.co/tooold"))
+    web.failures[("CC-MAIN-2026-47", 5)] = [504, 206]
+    web.crawls["CC-MAIN-2026-43"] = FakeCrawl([
+        ["https://hrmos.co/pages/hrco2/jobs/5", "https://jobs.lever.co/LeverCo/c"],
+        ["https://jobs.lever.co/olderco", "https://jobs.ashbyhq.com/ashco/d"],
+        ["https://jobs.ashbyhq.com/GoneCo"],
+        ["https://boards.greenhouse.io/failco/jobs/1"],
+        ["https://job-boards.eu.greenhouse.io/euco/jobs/1"],
+    ])
+    web.failures[("CC-MAIN-2026-43", 3)] = [503]
+    web.crawls["CC-MAIN-2026-39"] = FakeCrawl([["https://jobs.lever.co/tooold"]])
 
     web.ats.pages[GREENHOUSE_BOARD.format(token="acme")] = greenhouse_jobs(
         ("Backend Engineer", "Tokyo, Japan"), ("SRE Engineer", "Remote - Worldwide"), ("Recruiter", "Tokyo")
@@ -128,6 +174,47 @@ def web(monkeypatch, ats):
     return web
 
 
+async def test_a_crawl_is_read_from_the_blocks_around_each_prefix(web):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        read = await discover.crawl_urls(client, "CC-MAIN-2026-47")
+
+    assert read == (
+        [
+            "https://boards.greenhouse.io/",
+            "https://boards.greenhouse.io/acme/jobs/1",
+            "https://boards.greenhouse.io/embed/job_app?token=123",
+            "https://boards.greenhouse.io/embed/job_board?for=embedco",
+            "https://boards.greenhouse.io/Stripe/jobs/9",
+            "https://job-boards.greenhouse.io/Acme/jobs/2",
+            "https://jobs.lever.co/deadco",
+            "https://jobs.lever.co/leverco/b",
+            "https://jobs.lever.co/removedco/a",
+            "https://jobs.lever.co/robots.txt",
+            "https://hrmos.co/pages/hrco/jobs/1",
+        ],
+        [],
+    )
+    assert web.requested == [
+        ("CC-MAIN-2026-47", "cluster.idx"),
+        ("CC-MAIN-2026-47", "cdx-00000.gz", [2]),
+        ("CC-MAIN-2026-47", "cdx-00001.gz", [3, 4, 5]),
+        ("CC-MAIN-2026-47", "cdx-00001.gz", [3, 4, 5]),
+        ("CC-MAIN-2026-47", "cdx-00001.gz", [5, 6]),
+        ("CC-MAIN-2026-47", "cdx-00000.gz", [1, 2]),
+        ("CC-MAIN-2026-47", "cdx-00000.gz", [2]),
+        ("CC-MAIN-2026-47", "cdx-00000.gz", [0]),
+    ]
+
+
+async def test_a_crawl_whose_cluster_index_fails_has_every_host_failed(web):
+    web.failures[("CC-MAIN-2026-47", "cluster.idx")] = [503]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
+        read = await discover.crawl_urls(client, "CC-MAIN-2026-47")
+
+    assert read == ([], list(discover.PREFIXES))
+
+
 @pytest.fixture
 def boards_kansei_has(session):
     session.execute(delete(Crawl))
@@ -146,7 +233,7 @@ async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boa
 
     assert report == Report(
         crawls_read=["CC-MAIN-2026-47"],
-        crawls_incomplete=["CC-MAIN-2026-43"],
+        crawls_incomplete={"CC-MAIN-2026-43": ["boards.greenhouse.io"]},
         sources={
             "greenhouse": SourceReport(found=3, probed=2, answered=2, with_candidates=1, candidates=2),
             "lever": SourceReport(found=4, probed=3, answered=2, with_candidates=2, candidates=2),
@@ -207,13 +294,16 @@ async def test_a_later_run_reads_only_the_crawls_not_read_in_full(session, web, 
         report = await discover.discover(session, client, crawls=2, dry_run=False)
 
     assert web.requested == [
-        ("collinfo.json", None, None),
-        *[("CC-MAIN-2026-43", "boards.greenhouse.io", page) for page in ["count", "0", "0", "0"]],
-        ("CC-MAIN-2026-43", "job-boards.greenhouse.io", "count"),
-        *[("CC-MAIN-2026-43", prefix, page) for prefix in ["jobs.lever.co", "jobs.ashbyhq.com", "hrmos.co/pages"] for page in ["count", "0"]],
+        ("/collinfo.json",),
+        ("CC-MAIN-2026-43", "cluster.idx"),
+        *[("CC-MAIN-2026-43", "cdx-00000.gz", [2, 3])] * 3,
+        ("CC-MAIN-2026-43", "cdx-00000.gz", [4]),
+        ("CC-MAIN-2026-43", "cdx-00000.gz", [0, 1]),
+        ("CC-MAIN-2026-43", "cdx-00000.gz", [1, 2]),
+        ("CC-MAIN-2026-43", "cdx-00000.gz", [0]),
     ]
     assert (report.crawls_read_before, report.crawls_read, report.crawls_incomplete) == (
-        ["CC-MAIN-2026-47"], [], ["CC-MAIN-2026-43"]
+        ["CC-MAIN-2026-47"], [], {"CC-MAIN-2026-43": ["boards.greenhouse.io"]}
     )
 
 
@@ -224,7 +314,7 @@ async def test_a_run_with_no_unread_crawl_makes_one_request(session, web, boards
     async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
         await discover.discover(session, client, crawls=2, dry_run=False)
 
-    assert (web.requested, web.ats.requested) == ([("collinfo.json", None, None)], [])
+    assert (web.requested, web.ats.requested) == ([("/collinfo.json",)], [])
 
 
 async def test_a_gone_board_that_answers_comes_back(session, web, boards_kansei_has):
