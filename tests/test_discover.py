@@ -28,7 +28,7 @@ def cdx_line(url: str) -> str:
     return f"{surt(url)} 20261101000000 {json.dumps({'url': url, 'status': '200', 'mime': 'text/html'})}\n"
 
 
-class Block(NamedTuple):
+class Span(NamedTuple):
     file: str
     start: int
     end: int
@@ -39,7 +39,7 @@ class FakeCrawl:
 
     def __init__(self, *files: list[list[str]]) -> None:
         self.files: dict[str, bytes] = {}
-        self.blocks: list[Block] = []
+        self.blocks: list[Span] = []
         cluster = []
         for number, blocks in enumerate(files):
             name = f"cdx-{number:05}.gz"
@@ -47,7 +47,7 @@ class FakeCrawl:
             for urls in blocks:
                 member = gzip.compress("".join(map(cdx_line, urls)).encode())
                 cluster.append(f"{surt(urls[0])} 20261101000000\t{name}\t{len(content)}\t{len(member)}\t{len(cluster) + 1}\n")
-                self.blocks.append(Block(name, len(content), len(content) + len(member) - 1))
+                self.blocks.append(Span(name, len(content), len(content) + len(member) - 1))
                 content += member
             self.files[name] = content
         keys = [surt(url) for blocks in files for urls in blocks for url in urls]
@@ -78,10 +78,7 @@ class FakeWeb:
             self.requested.append((request.url.path,))
             if request.url.path != "/collinfo.json":
                 return httpx.Response(404)
-            return httpx.Response(200, json=[
-                {"id": crawl, "cdx-api": f"https://{INDEX}/{crawl}-index"}
-                for crawl in ["CC-MAIN-2026-47", "CC-MAIN-2026-43", "CC-MAIN-2026-39"]
-            ])
+            return httpx.Response(200, json=[{"id": crawl} for crawl in ["CC-MAIN-2026-47", "CC-MAIN-2026-43", "CC-MAIN-2026-39"]])
         if request.url.host != DATA:
             return self.ats.handle(request)
         *_, crawl, _, file = request.url.path.split("/")
@@ -206,13 +203,13 @@ async def test_a_crawl_is_read_from_the_blocks_around_each_prefix(web):
     ]
 
 
-async def test_a_crawl_whose_cluster_index_fails_has_every_host_failed(web):
+async def test_a_crawl_whose_cluster_index_fails_names_it(web):
     web.failures[("CC-MAIN-2026-47", "cluster.idx")] = [503]
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(web.handle)) as client:
         read = await discover.crawl_urls(client, "CC-MAIN-2026-47")
 
-    assert read == ([], list(discover.PREFIXES))
+    assert read == ([], ["cluster.idx"])
 
 
 @pytest.fixture

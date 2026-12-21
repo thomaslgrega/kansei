@@ -41,7 +41,7 @@ PREFIXES = {
     "hrmos.co/pages": "co,hrmos)/pages",
 }
 RETRY_DELAYS = (5, 20, 60, 120)
-TIMEOUT = httpx.Timeout(120, pool=None)
+COMMON_CRAWL_TIMEOUT = httpx.Timeout(120, pool=None)
 READ_ERRORS = (httpx.HTTPError, OSError, EOFError, zlib.error, ValueError, KeyError, TypeError)
 
 
@@ -60,7 +60,7 @@ class SourceReport:
 class Report:
     crawls_read_before: list[str] = field(default_factory=list)
     crawls_read: list[str] = field(default_factory=list)
-    # Each crawl not read in full, with the hosts that failed in it.
+    # Each crawl not read in full, with the hosts, or its cluster.idx, that failed.
     crawls_incomplete: dict[str, list[str]] = field(default_factory=dict)
     sources: dict[str, SourceReport] = field(default_factory=lambda: {source: SourceReport() for source in SOURCES})
 
@@ -69,9 +69,8 @@ class Report:
 async def common_crawl_get(
     client: httpx.AsyncClient, url: str, headers: dict[str, str] | None = None
 ) -> AsyncIterator[httpx.Response]:
-    """Stream a Common Crawl file, retrying while the server throttles."""
     for delay in (*RETRY_DELAYS, None):
-        async with client.stream("GET", url, headers=headers, timeout=TIMEOUT) as response:
+        async with client.stream("GET", url, headers=headers, timeout=COMMON_CRAWL_TIMEOUT) as response:
             if response.status_code not in {503, 504} or delay is None:
                 yield response.raise_for_status()
                 return
@@ -79,7 +78,7 @@ async def common_crawl_get(
 
 
 class Block(NamedTuple):
-    """A run of gzip members in one cdx file."""
+    """A byte range of one cdx file: one gzip member, or a run of them."""
 
     file: str
     offset: int
@@ -106,7 +105,6 @@ async def prefix_blocks(client: httpx.AsyncClient, crawl: str) -> dict[str, list
 
 
 def ranges(blocks: list[Block]) -> list[Block]:
-    """Join adjacent blocks of one file, to read each run in one request."""
     joined: list[Block] = []
     for block in blocks:
         if joined and joined[-1].file == block.file and joined[-1].offset + joined[-1].length == block.offset:
@@ -129,11 +127,10 @@ async def block_urls(client: httpx.AsyncClient, crawl: str, block: Block, prefix
 
 
 async def crawl_urls(client: httpx.AsyncClient, crawl: str) -> tuple[list[str], list[str]]:
-    """The URLs the crawl captured under each prefix, and the hosts that failed."""
     try:
         blocks = await prefix_blocks(client, crawl)
     except READ_ERRORS:
-        return [], list(PREFIXES)
+        return [], ["cluster.idx"]
     urls: list[str] = []
     failed = []
     for host, prefix in PREFIXES.items():
