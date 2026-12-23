@@ -3,13 +3,13 @@ from typing import get_args
 
 import httpx
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 import kansei
 from kansei import (
+    boards_to_backfill,
     boards_to_fetch,
-    boards_without_logo,
     fetch_board_logos,
     fetch_board_names,
     record_reads,
@@ -17,7 +17,6 @@ from kansei import (
     save_board_logos,
     save_board_names,
     save_postings,
-    unnamed_boards,
 )
 from kansei.db import Board, BoardSource, BoardStatus, Follow, Posting, Tracked, User
 
@@ -90,6 +89,16 @@ def test_record_reads_stamps_only_the_boards_read(session):
     ]
 
 
+def test_record_reads_stamps_as_many_boards_as_discovery_brings(session):
+    session.execute(delete(Board))
+    tokens = [f"board-{n}" for n in range(15_000)]
+    session.execute(insert(Board), [{"source": "greenhouse", "token": token} for token in tokens])
+
+    record_reads(session, {f"greenhouse:{token}": [] for token in tokens}, NOW)
+
+    assert session.execute(select(Board.last_read_at, func.count()).group_by(Board.last_read_at)).all() == [(NOW, 15_000)]
+
+
 def test_record_reads_marks_a_board_gone_once_its_reads_have_failed_for_seven_days(session):
     session.execute(delete(Board))
     down = httpx.ConnectError("down")
@@ -153,8 +162,7 @@ def test_the_name_and_logo_backfill_skips_removed_and_gone_boards(session):
     ])
     session.flush()
 
-    assert [(board.source, board.token) for board in unnamed_boards(session, NOW)] == [("lever", "a")]
-    assert [(board.source, board.token) for board in boards_without_logo(session, NOW)] == [("lever", "a")]
+    assert [(board.source, board.token) for board in boards_to_backfill(session, NOW, cap=10)] == [("lever", "a")]
 
 
 def test_a_new_board_is_active(session):
@@ -213,9 +221,9 @@ async def test_naming_fetches_only_unnamed_boards_and_keeps_failures_null(sessio
             return httpx.Response(200, text="<html><head><title>Mujin</title></head></html>")
         return httpx.Response(404, json={"name": "Gone"})
 
-    unnamed = unnamed_boards(session, NOW)
+    to_backfill = boards_to_backfill(session, NOW, cap=10)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        names = await fetch_board_names(client, unnamed)
+        names = await fetch_board_names(client, to_backfill)
     save_board_names(session, names, NOW)
 
     assert sorted(requested) == [
@@ -239,21 +247,37 @@ def test_the_name_and_logo_backfill_tries_a_board_at_most_once_a_day(session):
         Board(source="lever", token="never-tried"),
         Board(source="lever", token="tried-23h", name_and_logo_tried_at=NOW - timedelta(hours=23)),
         Board(source="lever", token="tried-25h", name_and_logo_tried_at=NOW - timedelta(hours=25)),
-        Board(source="lever", token="named", name="Named", name_and_logo_tried_at=NOW - timedelta(hours=25)),
     ])
     session.flush()
 
-    unnamed = unnamed_boards(session, NOW)
-    without_logo = boards_without_logo(session, NOW)
-    assert [board.token for board in unnamed] == ["never-tried", "tried-25h"]
-    assert [board.token for board in without_logo] == ["never-tried", "tried-25h", "named"]
+    to_backfill = boards_to_backfill(session, NOW, cap=10)
+    assert [board.token for board in to_backfill] == ["never-tried", "tried-25h"]
 
-    save_board_names(session, dict.fromkeys(unnamed), NOW)
-    save_board_logos(session, dict.fromkeys(without_logo), NOW)
-    later = NOW + timedelta(hours=23)
+    save_board_names(session, dict.fromkeys(to_backfill), NOW)
+    save_board_logos(session, dict.fromkeys(to_backfill), NOW)
 
-    assert [board.token for board in unnamed_boards(session, later)] == ["tried-23h"]
-    assert [board.token for board in boards_without_logo(session, later)] == ["tried-23h"]
+    assert [board.token for board in boards_to_backfill(session, NOW + timedelta(hours=23), cap=10)] == ["tried-23h"]
+
+
+@pytest.mark.parametrize(
+    ("cap", "tokens"),
+    [(10, ["new-1", "new-2", "tried-50h", "nameless-30h", "logoless-25h"]), (3, ["new-1", "new-2", "tried-50h"]), (0, [])],
+)
+def test_the_name_and_logo_backfill_takes_never_tried_boards_then_the_oldest_tries_up_to_the_cap(session, cap, tokens):
+    session.execute(delete(Board))
+    logo = "https://example.com/logo.png"
+    for board in [
+        Board(source="lever", token="logoless-25h", name="Acme", name_and_logo_tried_at=NOW - timedelta(hours=25)),
+        Board(source="lever", token="new-1"),
+        Board(source="lever", token="complete", name="Globex", logo_url=logo),
+        Board(source="lever", token="nameless-30h", logo_url=logo, name_and_logo_tried_at=NOW - timedelta(hours=30)),
+        Board(source="lever", token="tried-50h", name_and_logo_tried_at=NOW - timedelta(hours=50)),
+        Board(source="lever", token="new-2"),
+    ]:
+        session.add(board)
+        session.flush()
+
+    assert [board.token for board in boards_to_backfill(session, NOW, cap)] == tokens
 
 
 def test_save_board_names_never_overwrites_a_name_set_after_the_read(session):
@@ -377,9 +401,9 @@ async def test_the_ingest_fills_a_missing_logo_and_leaves_an_existing_one_alone(
             return httpx.Response(200, text='<html><img src="https://example.com/anthropic.png" alt="Anthropic Logo"></html>')
         return httpx.Response(404)
 
-    without_logo = boards_without_logo(session, NOW)
+    to_backfill = boards_to_backfill(session, NOW, cap=10)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        logos = await fetch_board_logos(client, without_logo)
+        logos = await fetch_board_logos(client, to_backfill)
     save_board_logos(session, logos, NOW)
 
     assert sorted(requested) == [

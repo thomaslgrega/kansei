@@ -221,16 +221,38 @@ def from_url(page: str, url: str) -> dict:
     }
 
 
-async def fetch_posting(client: httpx.AsyncClient, token: str, job_id: str) -> str:
-    url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs/{job_id}"
-    response = await client.get(url)
+# Greenhouse answers 429 past 500 requests a minute from one address, so kansei sends 480.
+GREENHOUSE_INTERVAL = 60 / 480
+GREENHOUSE_CONCURRENCY = 20
+# Keyed by client so everything fetched through one client shares the pace.
+GREENHOUSE_NEXT_TURN: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+GREENHOUSE_LIMITS: WeakKeyDictionary[httpx.AsyncClient, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+async def greenhouse_turn(client: httpx.AsyncClient) -> None:
+    now = asyncio.get_running_loop().time()
+    turn = max(now, GREENHOUSE_NEXT_TURN.get(client, now))
+    GREENHOUSE_NEXT_TURN[client] = turn + GREENHOUSE_INTERVAL
+    await asyncio.sleep(turn - now)
+
+
+async def greenhouse_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    limit = GREENHOUSE_LIMITS.setdefault(client, asyncio.Semaphore(GREENHOUSE_CONCURRENCY))
+    # The turn comes after the slot, so requests can't pile up past their turns and leave in a burst.
+    async with limit:
+        await greenhouse_turn(client)
+        response = await client.get(url)
     response.raise_for_status()
+    return response
+
+
+async def fetch_posting(client: httpx.AsyncClient, token: str, job_id: str) -> str:
+    response = await greenhouse_get(client, GREENHOUSE_JOB.format(token=token, job_id=job_id))
     return html_to_text(html.unescape(response.json()["content"]))
 
 
 async def fetch_greenhouse(client: httpx.AsyncClient, token: str) -> list[dict]:
-    response = await client.get(GREENHOUSE_BOARD.format(token=token))
-    response.raise_for_status()
+    response = await greenhouse_get(client, GREENHOUSE_BOARD.format(token=token))
     return [from_greenhouse(raw, token) for raw in response.json()["jobs"]]
 
 
@@ -323,8 +345,7 @@ async def fetch_url(client: httpx.AsyncClient, url: str) -> dict:
 
 
 async def greenhouse_name(client: httpx.AsyncClient, token: str) -> str:
-    response = await client.get(GREENHOUSE_BOARD_INFO.format(token=token))
-    response.raise_for_status()
+    response = await greenhouse_get(client, GREENHOUSE_BOARD_INFO.format(token=token))
     board = response.json()
     name = board.get("name") if isinstance(board, dict) else None
     return name if isinstance(name, str) else ""
@@ -373,8 +394,7 @@ def image_url(page: httpx.Response, src: str | None) -> str:
 
 
 async def greenhouse_logo(client: httpx.AsyncClient, token: str) -> str:
-    response = await client.get(GREENHOUSE_BOARD_PAGE.format(token=token))
-    response.raise_for_status()
+    response = await greenhouse_get(client, GREENHOUSE_BOARD_PAGE.format(token=token))
     images = BeautifulSoup(response.text, "html.parser").find_all("img", alt=True)
     logo = next((image for image in images if image["alt"].strip().lower().endswith("logo")), None)
     return image_url(response, logo.get("src") if logo else None)
