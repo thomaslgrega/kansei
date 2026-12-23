@@ -277,8 +277,7 @@ def links_to_page(soup: BeautifulSoup, page: int) -> bool:
 
 
 class HrmosListing(NamedTuple):
-    # The engineering headlines, by job ID.
-    headlines: dict[str, str]
+    engineering_headlines: dict[str, str]
     pages: int
 
 
@@ -299,7 +298,7 @@ async def fetch_hrmos_listing(client: httpx.AsyncClient, token: str) -> HrmosLis
 async def fetch_hrmos(client: httpx.AsyncClient, token: str) -> list[dict]:
     listing = await fetch_hrmos_listing(client, token)
     return list(await asyncio.gather(
-        *(fetch_hrmos_job(client, token, job_id, headline) for job_id, headline in listing.headlines.items())
+        *(fetch_hrmos_job(client, token, job_id, headline) for job_id, headline in listing.engineering_headlines.items())
     ))
 
 

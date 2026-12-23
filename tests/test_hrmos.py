@@ -325,9 +325,11 @@ class Ingest:
             kansei, "board_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(self.hrmos.handle))
         )
 
-    async def run(self, pages: dict[str, str], cap: int = 1000, boards: tuple[str, ...] = ("hrmos:acme",)) -> None:
+    async def run(
+        self, pages: dict[str, str], cap: int = 1000, boards: tuple[str, ...] | None = ("hrmos:acme",)
+    ) -> None:
         self.hrmos = FakeHrmos(pages)
-        self.monkeypatch.setattr(kansei.settings, "boards", list(boards))
+        self.monkeypatch.setattr(kansei.settings, "boards", boards and list(boards))
         self.monkeypatch.setattr(kansei.settings, "hrmos_pages_per_run", cap)
         self.started = datetime.now(UTC)
         await kansei.amain()
@@ -374,7 +376,14 @@ async def test_a_posting_the_ingest_does_not_open_stays_listed_from_its_row_and_
     assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
     assert ingest.session.scalar(select(Posting.posted_at).where(Posting.source == "hrmos")) == posted_at
     assert ingest.pages() == [("101", "SREエンジニア", False)]
-    assert "1 candidates, 1 not opened this run, 0 already extracted" in capsys.readouterr().out
+    prompt_sha, _ = kansei.prompt_snapshot()
+    [line] = [line for line in capsys.readouterr().out.splitlines() if " candidates, " in line]
+    assert line == (
+        "1 candidates, 1 kept from their rows, 0 already extracted with "
+        f"{kansei.settings.openai_model} and prompt {prompt_sha}, 0 need the model, sending 0 "
+        f"(LLM_MAX_POSTINGS=0, {kansei.settings.llm_daily_limit} of "
+        f"LLM_DAILY_LIMIT={kansei.settings.llm_daily_limit} unused in the last 24 hours)"
+    )
 
 
 async def test_a_new_posting_past_the_cap_is_saved_once_a_later_run_opens_it(ingest):
@@ -462,3 +471,26 @@ async def test_each_run_reports_its_hrmos_reads_in_one_line(ingest, capsys):
     assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("hrmos:")] == [
         "hrmos: 1 boards, 2 listing pages, 2 job pages opened (1 new, 1 refreshed), 2 new postings left waiting"
     ]
+
+
+@pytest.mark.parametrize(
+    ("globex_pages", "cap"),
+    [
+        pytest.param({"https://hrmos.co/pages/globex/jobs/201": job_page("QA")}, 1, id="left waiting"),
+        pytest.param({}, 2, id="failed"),
+    ],
+)
+async def test_a_board_with_a_new_posting_not_read_yet_is_read_again_next_run(ingest, globex_pages, cap):
+    globex = "https://hrmos.co/pages/globex/jobs"
+    initech = "https://hrmos.co/pages/initech/jobs"
+    for token in ("acme", "globex", "initech"):
+        ingest.session.add(Board(source="hrmos", token=token, name=token, logo_url="https://example.com/logo.png"))
+        ingest.session.flush()
+    ingest.session.commit()
+
+    await ingest.run(SRE | globex_pages | {
+        globex: board_page({"201": "QAエンジニア"}).replace(BOARD, globex),
+        initech: board_page({"301": "経理"}).replace(BOARD, initech),
+    }, cap=cap, boards=None)
+
+    assert kansei.boards_to_fetch(ingest.session, datetime.now(UTC)) == ["hrmos:acme", "hrmos:globex"]
