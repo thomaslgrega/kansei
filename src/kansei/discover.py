@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
-from weakref import WeakKeyDictionary
 
 import httpx
 from bs4 import BeautifulSoup
@@ -237,19 +236,6 @@ def failure_reason(error: Exception) -> str:
             return type(error).__name__
 
 
-# Greenhouse answers 429 past 500 requests a minute from one address, so discovery sends 480.
-GREENHOUSE_INTERVAL = 60 / 480
-# Keyed by client so the pace holds from one crawl to the next.
-GREENHOUSE_NEXT_TURN: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
-
-
-async def greenhouse_turn(client: httpx.AsyncClient) -> None:
-    now = asyncio.get_running_loop().time()
-    turn = max(now, GREENHOUSE_NEXT_TURN.get(client, now))
-    GREENHOUSE_NEXT_TURN[client] = turn + GREENHOUSE_INTERVAL
-    await asyncio.sleep(turn - now)
-
-
 async def probe(
     client: httpx.AsyncClient, limit: asyncio.Semaphore, source: str, token: str
 ) -> list[JobPosting] | Exception:
@@ -257,8 +243,6 @@ async def probe(
         try:
             if source == "hrmos":
                 return await hrmos_listing(client, token)
-            if source == "greenhouse":
-                await greenhouse_turn(client)
             return await read_board(client, source, token)
         except BOARD_ERRORS as error:
             return error

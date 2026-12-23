@@ -15,7 +15,19 @@ import httpx
 from openai import AsyncOpenAI
 from openai.types.responses import ParsedResponse
 from pydantic import BaseModel, HttpUrl, ValidationError
-from sqlalchemy import ColumnElement, delete, exists, func, or_, select, tuple_, update
+from sqlalchemy import (
+    ARRAY,
+    ColumnElement,
+    Text,
+    cast,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import InstrumentedAttribute, Session
 
@@ -32,6 +44,7 @@ from kansei.db import (
 )
 from kansei.llm import PostingFacts, cost_usd, extract, openai_client, prompt_snapshot
 from kansei.sources import (
+    GREENHOUSE_CONCURRENCY,
     HRMOS_JOB,
     SOURCES,
     HrmosListing,
@@ -97,7 +110,10 @@ def boards_to_fetch(session: Session, now: datetime) -> list[str]:
 
 
 def board_in(boards: Iterable[str]) -> ColumnElement[bool]:
-    return tuple_(Board.source, Board.token).in_([tuple(board.split(":", 1)) for board in boards])
+    # Two arrays, because Postgres runs out of stack on a list of thousands of pairs.
+    pairs = [board.split(":", 1) for board in boards]
+    sources, tokens = (cast([pair[n] for pair in pairs], ARRAY(Text)) for n in (0, 1))
+    return tuple_(Board.source, Board.token).in_(select(func.unnest(sources), func.unnest(tokens)))
 
 
 def record_reads(
@@ -123,9 +139,17 @@ def record_reads(
     return [f"{source}:{token}" for _, source, token in sorted(gone)]
 
 
-def unnamed_boards(session: Session, now: datetime) -> list[Board]:
+def boards_to_backfill(session: Session, now: datetime, cap: int) -> list[Board]:
+    """Boards missing a name or logo, never-tried ones first, then the ones tried longest ago, up to the cap."""
     return list(session.scalars(
-        select(Board).where(Board.name.is_(None), Board.status == "active", not_since_a_day(Board.name_and_logo_tried_at, now)).order_by(Board.id)
+        select(Board)
+        .where(
+            or_(Board.name.is_(None), Board.logo_url.is_(None)),
+            Board.status == "active",
+            not_since_a_day(Board.name_and_logo_tried_at, now),
+        )
+        .order_by(Board.name_and_logo_tried_at.asc().nulls_first(), Board.id)
+        .limit(cap)
     ))
 
 
@@ -143,10 +167,11 @@ def remove_board(session: Session, board: str) -> None:
 
 
 async def fetch_board_names(client: httpx.AsyncClient, boards: list[Board]) -> dict[Board, str | None]:
+    unnamed = [board for board in boards if board.name is None]
     names = await asyncio.gather(
-        *(fetch_board_name(client, board.source, board.token) for board in boards)
+        *(fetch_board_name(client, board.source, board.token) for board in unnamed)
     )
-    return dict(zip(boards, names))
+    return dict(zip(unnamed, names))
 
 
 def record_name_and_logo_tries(session: Session, boards: Iterable[Board], now: datetime) -> None:
@@ -163,19 +188,12 @@ def save_board_names(session: Session, names: dict[Board, str | None], now: date
             )
 
 
-def boards_without_logo(session: Session, now: datetime) -> list[Board]:
-    return list(session.scalars(
-        select(Board)
-        .where(Board.logo_url.is_(None), Board.status == "active", not_since_a_day(Board.name_and_logo_tried_at, now))
-        .order_by(Board.id)
-    ))
-
-
 async def fetch_board_logos(client: httpx.AsyncClient, boards: list[Board]) -> dict[Board, str | None]:
+    without_logo = [board for board in boards if board.logo_url is None]
     logos = await asyncio.gather(
-        *(fetch_board_logo(client, board.source, board.token) for board in boards)
+        *(fetch_board_logo(client, board.source, board.token) for board in without_logo)
     )
-    return dict(zip(boards, logos))
+    return dict(zip(without_logo, logos))
 
 
 def save_board_logos(session: Session, logos: dict[Board, str | None], now: datetime) -> None:
@@ -192,23 +210,31 @@ def board_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=httpx.Timeout(settings.request_timeout, pool=None),
         limits=httpx.Limits(max_connections=settings.board_concurrency),
+        # Its own connections, so a Greenhouse request whose turn has come doesn't queue behind other sources.
+        mounts={
+            "https://*.greenhouse.io": httpx.AsyncHTTPTransport(
+                limits=httpx.Limits(max_connections=GREENHOUSE_CONCURRENCY)
+            )
+        },
     )
 
 
 async def fetch_boards[T](
-    boards: list[str], sources: dict[str, Callable[[httpx.AsyncClient, str], Awaitable[T]]]
+    client: httpx.AsyncClient,
+    boards: list[str],
+    sources: dict[str, Callable[[httpx.AsyncClient, str], Awaitable[T]]],
 ) -> dict[str, T | Exception]:
     parsed = [board.split(":", 1) for board in boards]
-    async with board_client() as client:
-        results = await asyncio.gather(
-            *(sources[source](client, token) for source, token in parsed),
-            return_exceptions=True,
-        )
+    results = await asyncio.gather(
+        *(sources[source](client, token) for source, token in parsed),
+        return_exceptions=True,
+    )
     return dict(zip(boards, results))
 
 
 async def fetch_all(boards: list[str]) -> dict[str, list[dict] | Exception]:
-    return await fetch_boards(boards, SOURCES)
+    async with board_client() as client:
+        return await fetch_boards(client, boards, SOURCES)
 
 
 def validate(jobs: list[dict]) -> tuple[list[JobPosting], list[tuple[int, str]]]:
@@ -328,7 +354,7 @@ class HrmosRead:
         )
 
 
-async def read_hrmos(listings: dict[str, HrmosListing], cap: int) -> HrmosRead:
+async def read_hrmos(client: httpx.AsyncClient, listings: dict[str, HrmosListing], cap: int) -> HrmosRead:
     by_board = {
         board: [
             HrmosPosting(board.removeprefix("hrmos:"), job_id, headline)
@@ -341,10 +367,9 @@ async def read_hrmos(listings: dict[str, HrmosListing], cap: int) -> HrmosRead:
         pages = hrmos_pages(session, on_boards)
         stored = stored_hrmos_jobs(session, on_boards)
     opened = pages_to_open(on_boards, pages, cap)
-    async with board_client() as client:
-        jobs = await asyncio.gather(
-            *(fetch_hrmos_job(client, posting.token, posting.id, posting.headline) for posting in opened)
-        )
+    jobs = await asyncio.gather(
+        *(fetch_hrmos_job(client, posting.token, posting.id, posting.headline) for posting in opened)
+    )
     fetched = {posting.url: job for posting, raw in zip(opened, jobs) for job in validate([raw])[0]}
     return HrmosRead(sum(listing.pages for listing in listings.values()), by_board, pages, opened, fetched, stored)
 
@@ -452,12 +477,11 @@ async def model_input(http: httpx.AsyncClient, job: JobPosting) -> str:
     return f"{job.title}\n\n{posting}"
 
 
-async def fetch_texts(jobs: list[JobPosting]) -> list[str | Exception]:
-    async with board_client() as http:
-        return await asyncio.gather(
-            *(model_input(http, job) for job in jobs),
-            return_exceptions=True,
-        )
+async def fetch_texts(client: httpx.AsyncClient, jobs: list[JobPosting]) -> list[str | Exception]:
+    return await asyncio.gather(
+        *(model_input(client, job) for job in jobs),
+        return_exceptions=True,
+    )
 
 
 async def extract_one(
@@ -486,14 +510,18 @@ async def extract_batch(
 
 
 async def amain() -> None:
+    # One client for the whole run, so every phase shares Greenhouse's pace.
+    async with board_client() as client:
+        await ingest(client)
+
+
+async def ingest(client: httpx.AsyncClient) -> None:
     now = datetime.now(UTC)
     with Session(engine) as session:
-        unnamed = unnamed_boards(session, now)
-        without_logo = boards_without_logo(session, now)
-    async with board_client() as client:
-        names, logos = await asyncio.gather(
-            fetch_board_names(client, unnamed), fetch_board_logos(client, without_logo)
-        )
+        to_backfill = boards_to_backfill(session, now, settings.names_and_logos_per_run)
+    names, logos = await asyncio.gather(
+        fetch_board_names(client, to_backfill), fetch_board_logos(client, to_backfill)
+    )
     with Session(engine) as session, session.begin():
         save_board_names(session, names, now)
         save_board_logos(session, logos, now)
@@ -504,12 +532,13 @@ async def amain() -> None:
     with Session(engine) as session:
         to_fetch = boards_to_fetch(session, now)
     started = time.perf_counter()
-    results = await fetch_boards(to_fetch, SOURCES | {"hrmos": fetch_hrmos_listing})
+    results = await fetch_boards(client, to_fetch, SOURCES | {"hrmos": fetch_hrmos_listing})
 
     boards = {t: r for t, r in results.items() if not isinstance(r, Exception)}
     failed = {t: r for t, r in results.items() if isinstance(r, Exception)}
 
     hrmos = await read_hrmos(
+        client,
         {board: result for board, result in boards.items() if isinstance(result, HrmosListing)},
         settings.hrmos_pages_per_run,
     )
@@ -545,7 +574,7 @@ async def amain() -> None:
 
     # An HRMOS posting rebuilt from its row has no text to extract.
     with_text = [job for job in candidates if job.source != "hrmos" or job.description is not None]
-    texts = dict(zip((str(job.url) for job in with_text), await fetch_texts(with_text)))
+    texts = dict(zip((str(job.url) for job in with_text), await fetch_texts(client, with_text)))
     for url, text in texts.items():
         if isinstance(text, Exception):
             print(f"    could not fetch {url}: {type(text).__name__}")

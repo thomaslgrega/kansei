@@ -10,7 +10,7 @@ import httpx
 import pytest
 from sqlalchemy import delete, select
 
-from kansei import discover
+from kansei import discover, sources
 from kansei.db import Board, Crawl, Posting
 from kansei.discover import Report, SourceReport
 from kansei.sources import ASHBY_BOARD, GREENHOUSE_BOARD, HRMOS_BOARD, LEVER_BOARD
@@ -129,7 +129,7 @@ def lever_jobs(*jobs: tuple[str, str]) -> httpx.Response:
 @pytest.fixture
 def web(monkeypatch, ats):
     monkeypatch.setattr(discover, "RETRY_DELAYS", (0, 0))
-    monkeypatch.setattr(discover, "GREENHOUSE_INTERVAL", 0)
+    monkeypatch.setattr(sources, "GREENHOUSE_INTERVAL", 0)
     web = FakeWeb(ats)
     web.crawls["CC-MAIN-2026-47"] = FakeCrawl(
         [

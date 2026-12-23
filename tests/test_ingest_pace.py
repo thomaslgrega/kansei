@@ -1,0 +1,100 @@
+import asyncio
+
+import httpx
+import pytest
+from sqlalchemy import delete
+
+import kansei
+from kansei.db import Board
+
+JOB = {
+    "id": 1,
+    "title": "Software Engineer",
+    "absolute_url": "https://job-boards.greenhouse.io/pace1/jobs/1",
+    "updated_at": "2026-12-01T00:00:00Z",
+    "location": {"name": "Tokyo, Japan"},
+}
+PAGES = {
+    "https://boards-api.greenhouse.io/v1/boards/pace1/jobs": {"jobs": [JOB]},
+    "https://boards-api.greenhouse.io/v1/boards/pace1/jobs/1": {"content": "Build things."},
+    "https://boards-api.greenhouse.io/v1/boards/pace2/jobs": {"jobs": []},
+}
+
+
+@pytest.fixture
+def events(session, monkeypatch):
+    """The URLs a run requests and the waits before them, for two Greenhouse boards around a Lever one."""
+    events = []
+
+    async def sleep(delay: float) -> None:
+        events.append(delay)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        events.append(str(request.url))
+        page = PAGES.get(str(request.url))
+        return httpx.Response(404) if page is None else httpx.Response(200, json=page)
+
+    session.execute(delete(Board))
+    for source, token in [("greenhouse", "pace1"), ("lever", "pace3"), ("greenhouse", "pace2")]:
+        session.add(Board(source=source, token=token))
+        session.flush()
+    session.commit()
+    monkeypatch.setattr(kansei, "engine", session.connection())
+    monkeypatch.setattr(kansei.settings, "boards", None)
+    monkeypatch.setattr(kansei.settings, "llm_max_postings", 0)
+    monkeypatch.setattr(kansei, "board_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return events
+
+
+async def test_a_run_sends_all_its_greenhouse_requests_at_one_pace_of_480_a_minute(events, monkeypatch):
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 1000.0)
+
+    await kansei.amain()
+
+    assert events == [
+        0, "https://boards-api.greenhouse.io/v1/boards/pace1",
+        "https://jobs.lever.co/pace3",
+        0.125, "https://boards-api.greenhouse.io/v1/boards/pace2",
+        0.25, "https://job-boards.greenhouse.io/pace1",
+        "https://jobs.lever.co/pace3",
+        0.375, "https://job-boards.greenhouse.io/pace2",
+        0.5, "https://boards-api.greenhouse.io/v1/boards/pace1/jobs",
+        "https://api.lever.co/v0/postings/pace3?mode=json",
+        0.625, "https://boards-api.greenhouse.io/v1/boards/pace2/jobs",
+        0.75, "https://boards-api.greenhouse.io/v1/boards/pace1/jobs/1",
+    ]
+
+
+async def test_a_run_past_its_name_and_logo_cap_still_reads_every_board(events, monkeypatch):
+    monkeypatch.setattr(kansei.settings, "names_and_logos_per_run", 1)
+
+    await kansei.amain()
+
+    assert [event for event in events if isinstance(event, str)] == [
+        "https://boards-api.greenhouse.io/v1/boards/pace1",
+        "https://job-boards.greenhouse.io/pace1",
+        "https://boards-api.greenhouse.io/v1/boards/pace1/jobs",
+        "https://api.lever.co/v0/postings/pace3?mode=json",
+        "https://boards-api.greenhouse.io/v1/boards/pace2/jobs",
+        "https://boards-api.greenhouse.io/v1/boards/pace1/jobs/1",
+    ]
+
+
+async def test_greenhouse_requests_queue_for_their_own_connections(monkeypatch):
+    pools = {}
+
+    async def handle(pool: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        pools[request.url.host] = pool
+        return httpx.Response(200)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    greenhouse = ["boards-api.greenhouse.io", "job-boards.greenhouse.io"]
+    others = ["api.lever.co", "jobs.lever.co", "api.ashbyhq.com", "jobs.ashbyhq.com", "hrmos.co"]
+    async with kansei.board_client() as client:
+        for host in greenhouse + others:
+            await client.get(f"https://{host}/")
+
+    shared = pools["hrmos.co"]
+    assert [host for host in pools if pools[host] is shared] == others
+    assert pools["boards-api.greenhouse.io"] is pools["job-boards.greenhouse.io"]
