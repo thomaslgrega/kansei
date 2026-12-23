@@ -4,10 +4,11 @@ import re
 import statistics
 import sys
 import time
-from collections import Counter
-from collections.abc import Iterable
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from itertools import batched, zip_longest
+from typing import Literal, NamedTuple
 
 import httpx
 from openai import AsyncOpenAI
@@ -18,12 +19,25 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import InstrumentedAttribute, Session
 
 from kansei.config import settings
-from kansei.db import OPEN_FOR, Board, BoardSource, Extraction, Follow, Posting, engine
+from kansei.db import (
+    OPEN_FOR,
+    Board,
+    BoardSource,
+    Extraction,
+    Follow,
+    HrmosPage,
+    Posting,
+    engine,
+)
 from kansei.llm import PostingFacts, cost_usd, extract, openai_client, prompt_snapshot
 from kansei.sources import (
+    HRMOS_JOB,
     SOURCES,
+    HrmosListing,
     fetch_board_logo,
     fetch_board_name,
+    fetch_hrmos_job,
+    fetch_hrmos_listing,
     fetch_posting,
     fetch_url,
     is_engineering,
@@ -85,7 +99,7 @@ def board_in(boards: Iterable[str]) -> ColumnElement[bool]:
     return tuple_(Board.source, Board.token).in_([tuple(board.split(":", 1)) for board in boards])
 
 
-def record_reads(session: Session, results: dict[str, list[dict] | Exception], now: datetime) -> list[str]:
+def record_reads(session: Session, results: dict[str, object], now: datetime) -> list[str]:
     """Stamp the boards read and track their failed reads; return the boards that went gone."""
     failed = [board for board, result in results.items() if isinstance(result, Exception)]
     succeeded = [board for board, result in results.items() if not isinstance(result, Exception)]
@@ -175,14 +189,20 @@ def board_client() -> httpx.AsyncClient:
     )
 
 
-async def fetch_all(boards: list[str]) -> dict[str, list[dict] | Exception]:
+async def fetch_boards[T](
+    boards: list[str], sources: dict[str, Callable[[httpx.AsyncClient, str], Awaitable[T]]]
+) -> dict[str, T | Exception]:
     parsed = [board.split(":", 1) for board in boards]
     async with board_client() as client:
         results = await asyncio.gather(
-            *(SOURCES[source](client, token) for source, token in parsed),
+            *(sources[source](client, token) for source, token in parsed),
             return_exceptions=True,
         )
     return dict(zip(boards, results))
+
+
+async def fetch_all(boards: list[str]) -> dict[str, list[dict] | Exception]:
+    return await fetch_boards(boards, SOURCES)
 
 
 def validate(jobs: list[dict]) -> tuple[list[JobPosting], list[tuple[int, str]]]:
@@ -203,10 +223,98 @@ async def board_jobs(client: httpx.AsyncClient, source: str, token: str) -> list
     return validate(jobs)[0]
 
 
-def save_postings(session: Session, jobs: list[JobPosting], seen_at: datetime) -> dict[str, int]:
-    if not jobs:
-        return {}
+class HrmosPosting(NamedTuple):
+    token: str
+    id: str
+    headline: str
 
+    @property
+    def url(self) -> str:
+        return HRMOS_JOB.format(token=self.token, job_id=self.id)
+
+
+def pages_to_open(listed: list[HrmosPosting], pages: dict[str, HrmosPage], cap: int) -> list[HrmosPosting]:
+    """New and changed postings in turn across boards, then the ones read longest ago, up to the cap."""
+    unread: defaultdict[str, list[HrmosPosting]] = defaultdict(list)
+    read = []
+    for posting in listed:
+        page = pages.get(posting.url)
+        if page is None or page.headline != posting.headline:
+            unread[posting.token].append(posting)
+        else:
+            read.append(posting)
+    first = [posting for turn in zip_longest(*unread.values()) for posting in turn if posting is not None]
+    return (first + sorted(read, key=lambda posting: pages[posting.url].read_at))[:cap]
+
+
+def hrmos_pages(session: Session, listed: list[HrmosPosting]) -> dict[str, HrmosPage]:
+    urls = [posting.url for posting in listed]
+    return {page.url: page for page in session.scalars(select(HrmosPage).where(HrmosPage.url.in_(urls)))}
+
+
+def stored_hrmos_jobs(session: Session, listed: list[HrmosPosting]) -> dict[str, JobPosting]:
+    """Rebuild each listed posting from its row, without its text."""
+    rows = session.execute(
+        select(Posting.url, Posting.title, Posting.location, Posting.posted_at, Posting.headline)
+        .outerjoin(HrmosPage, HrmosPage.url == Posting.url)
+        .where(
+            Posting.source == "hrmos",
+            Posting.token.in_({posting.token for posting in listed}),
+            # A row older than its page's last read stopped being a candidate at that read.
+            or_(HrmosPage.url.is_(None), Posting.last_seen_at >= HrmosPage.read_at),
+        )
+    )
+    stored = {row.url: row for row in rows}
+    return {
+        posting.url: JobPosting(
+            source="hrmos",
+            token=posting.token,
+            id=posting.id,
+            title=row.title,
+            url=row.url,
+            posted_at=row.posted_at,
+            location=row.location,
+            headline=row.headline,
+        )
+        for posting in listed
+        if (row := stored.get(posting.url)) is not None
+    }
+
+
+async def open_hrmos_pages(postings: list[HrmosPosting]) -> dict[str, JobPosting]:
+    """Open the postings' job pages and return the ones that could be read, by URL."""
+    async with board_client() as client:
+        jobs = await asyncio.gather(
+            *(fetch_hrmos_job(client, posting.token, posting.id, posting.headline) for posting in postings)
+        )
+    return {job["url"]: read for job in jobs for read in validate([job])[0]}
+
+
+def save_hrmos_pages(
+    session: Session,
+    opened: list[HrmosPosting],
+    read: dict[str, JobPosting],
+    pages: dict[str, HrmosPage],
+    read_at: datetime,
+) -> None:
+    # A failed page keeps its old headline, so a changed posting is still changed next run.
+    headlines = {
+        posting.url: posting.headline if posting.url in read else pages[posting.url].headline
+        for posting in opened
+        if posting.url in read or posting.url in pages
+    }
+    if not headlines:
+        return
+    statement = insert(HrmosPage).values(
+        [{"url": url, "headline": headline, "read_at": read_at} for url, headline in headlines.items()]
+    )
+    session.execute(statement.on_conflict_do_update(
+        index_elements=[HrmosPage.url],
+        set_={"headline": statement.excluded.headline, "read_at": statement.excluded.read_at},
+    ))
+
+
+def save_postings(session: Session, jobs: list[JobPosting], seen_at: datetime) -> dict[str, int]:
     rows = [
         {
             "url": str(job.url),
@@ -222,19 +330,23 @@ def save_postings(session: Session, jobs: list[JobPosting], seen_at: datetime) -
         }
         for job in jobs
     ]
-    statement = insert(Posting).values(rows)
-    statement = statement.on_conflict_do_update(
-        index_elements=[Posting.url],
-        set_={
-            "title": statement.excluded.title,
-            "location": statement.excluded.location,
-            "posted_at": statement.excluded.posted_at,
-            "company_name": statement.excluded.company_name,
-            "headline": statement.excluded.headline,
-            "last_seen_at": statement.excluded.last_seen_at,
-        },
-    ).returning(Posting.url, Posting.id)
-    return {url: posting_id for url, posting_id in session.execute(statement)}
+    ids = {}
+    # Postgres takes at most 65,535 parameters in one statement.
+    for batch in batched(rows, 1000):
+        statement = insert(Posting).values(batch)
+        statement = statement.on_conflict_do_update(
+            index_elements=[Posting.url],
+            set_={
+                "title": statement.excluded.title,
+                "location": statement.excluded.location,
+                "posted_at": statement.excluded.posted_at,
+                "company_name": statement.excluded.company_name,
+                "headline": statement.excluded.headline,
+                "last_seen_at": statement.excluded.last_seen_at,
+            },
+        ).returning(Posting.url, Posting.id)
+        ids |= {url: posting_id for url, posting_id in session.execute(statement)}
+    return ids
 
 
 def sha256(text: str) -> str:
@@ -338,16 +450,35 @@ async def amain() -> None:
     with Session(engine) as session:
         to_fetch = boards_to_fetch(session, now)
     started = time.perf_counter()
-    results = await fetch_all(to_fetch)
-    elapsed = time.perf_counter() - started
+    results = await fetch_boards(to_fetch, SOURCES | {"hrmos": fetch_hrmos_listing})
 
     boards = {t: r for t, r in results.items() if not isinstance(r, Exception)}
     failed = {t: r for t, r in results.items() if isinstance(r, Exception)}
 
-    total_failed = 0
+    listings = {board: result for board, result in boards.items() if isinstance(result, HrmosListing)}
+    hrmos_listed = {
+        board: [
+            HrmosPosting(board.removeprefix("hrmos:"), job_id, headline)
+            for job_id, headline in listing.headlines.items()
+        ]
+        for board, listing in listings.items()
+    }
+    listed = [posting for postings in hrmos_listed.values() for posting in postings]
+    with Session(engine) as session:
+        pages = hrmos_pages(session, listed)
+        stored = stored_hrmos_jobs(session, listed)
+    to_open = pages_to_open(listed, pages, settings.hrmos_pages_per_run)
+    read = await open_hrmos_pages(to_open)
+    elapsed = time.perf_counter() - started
+
+    total_failed = len(to_open) - len(read)
     postings: list[JobPosting] = []
 
-    for token, jobs in boards.items():
+    for board, jobs in boards.items():
+        if board in hrmos_listed:
+            urls = [posting.url for posting in hrmos_listed[board]]
+            postings += [job for url in urls if (job := read.get(url) or stored.get(url))]
+            continue
         passed_jobs, failed_jobs = validate(jobs)
         postings += passed_jobs
         total_failed += len(failed_jobs)
@@ -356,7 +487,9 @@ async def amain() -> None:
 
     with Session(engine) as session, session.begin():
         gone = record_reads(session, results, now)
-        ids = save_postings(session, candidates, datetime.now(UTC))
+        seen_at = datetime.now(UTC)
+        ids = save_postings(session, candidates, seen_at)
+        save_hrmos_pages(session, to_open, read, pages, seen_at)
 
     total = total_passed + total_failed
     print(f"{total} jobs from {len(boards)}/{len(results)} boards in {elapsed:.2f}s")
@@ -365,8 +498,17 @@ async def amain() -> None:
     for board in gone:
         print(f"  gone {board}: every read failed for {GONE_AFTER.days} days")
     print(f"{total_passed} validated, {total_failed} invalid")
+    opened_new = sum(posting.url not in pages for posting in to_open)
+    waiting = sum(posting.url not in pages for posting in listed) - opened_new
+    print(
+        f"hrmos: {len(listings)} boards, {sum(listing.pages for listing in listings.values())} listing pages, "
+        f"{len(to_open)} job pages opened ({opened_new} new, {len(to_open) - opened_new} refreshed), "
+        f"{waiting} new postings left waiting"
+    )
 
-    texts = dict(zip((str(job.url) for job in candidates), await fetch_texts(candidates)))
+    # An HRMOS posting rebuilt from its row has no text to extract.
+    with_text = [job for job in candidates if job.source != "hrmos" or job.description is not None]
+    texts = dict(zip((str(job.url) for job in with_text), await fetch_texts(with_text)))
     for url, text in texts.items():
         if isinstance(text, Exception):
             print(f"    could not fetch {url}: {type(text).__name__}")
@@ -380,7 +522,8 @@ async def amain() -> None:
         )
     todo, pending_count = pending_extractions(texts, ids, before, cap)
     print(
-        f"{len(candidates)} candidates, {fetched - pending_count} already extracted with "
+        f"{len(candidates)} candidates, {len(candidates) - len(with_text)} not opened this run, "
+        f"{fetched - pending_count} already extracted with "
         f"{settings.openai_model} and prompt {prompt_sha}, {pending_count} need the model, "
         f"sending {len(todo)} (LLM_MAX_POSTINGS={settings.llm_max_postings}, "
         f"{left} of LLM_DAILY_LIMIT={settings.llm_daily_limit} unused in the last 24 hours)"

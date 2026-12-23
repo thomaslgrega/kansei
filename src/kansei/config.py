@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     boards: list[str] | None = None
     request_timeout: float = 10.0
     board_concurrency: int = 20
+    hrmos_pages_per_run: int = 1000
     openai_model: str = "gpt-6-luna"
     llm_max_postings: int = 300
     llm_daily_limit: int = 300
