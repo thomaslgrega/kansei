@@ -22,7 +22,7 @@ docker build --platform linux/amd64 -t "$image" .
 docker push "$image"
 gcloud run jobs deploy migrate --image="$image" --wait
 gcloud run deploy kansei --image="$image"
-# Timeout under the scheduler interval and no retries, so ingest runs never overlap.
+# Timeout under the scheduler interval and no retries, so a run is gone before the next one starts.
 gcloud run jobs deploy ingest --image="$image" --task-timeout=50m --max-retries=0
 # No retries: next week's run reads again any crawl this one didn't finish.
 gcloud run jobs deploy discover --image="$image" --command=kansei-discover --task-timeout=24h --max-retries=0
