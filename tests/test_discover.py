@@ -1,5 +1,7 @@
+import asyncio
 import gzip
 import json
+from collections import Counter
 from datetime import UTC, datetime
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -127,6 +129,7 @@ def lever_jobs(*jobs: tuple[str, str]) -> httpx.Response:
 @pytest.fixture
 def web(monkeypatch, ats):
     monkeypatch.setattr(discover, "RETRY_DELAYS", (0, 0))
+    monkeypatch.setattr(discover, "GREENHOUSE_INTERVAL", 0)
     web = FakeWeb(ats)
     web.crawls["CC-MAIN-2026-47"] = FakeCrawl(
         [
@@ -233,11 +236,80 @@ async def test_a_dry_run_reports_what_discovery_would_bring_in(session, web, boa
         crawls_incomplete={"CC-MAIN-2026-43": ["boards.greenhouse.io"]},
         sources={
             "greenhouse": SourceReport(found=3, probed=2, answered=2, with_candidates=1, candidates=2),
-            "lever": SourceReport(found=4, probed=3, answered=2, with_candidates=2, candidates=2),
+            "lever": SourceReport(
+                found=4, probed=3, answered=2, failures=Counter({"HTTP 404": 1}), with_candidates=2, candidates=2
+            ),
             "ashby": SourceReport(found=2, probed=2, answered=2, with_candidates=0, candidates=0),
             "hrmos": SourceReport(found=2, probed=2, answered=2, with_candidates=1, candidates=1),
         },
     )
+
+
+async def test_a_report_counts_failed_probes_by_reason(session, web, boards_kansei_has):
+    def handle(request: httpx.Request) -> httpx.Response:
+        match str(request.url):
+            case "https://boards-api.greenhouse.io/v1/boards/acme/jobs":
+                return httpx.Response(429)
+            case "https://boards-api.greenhouse.io/v1/boards/embedco/jobs":
+                raise httpx.ReadTimeout("slow", request=request)
+            case "https://api.lever.co/v0/postings/leverco?mode=json":
+                return httpx.Response(200, text="<html>")
+            case "https://hrmos.co/pages/hrco/jobs":
+                raise httpx.ConnectError("refused", request=request)
+            case _:
+                return web.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        report = await discover.discover(session, client, crawls=1, dry_run=True)
+
+    assert {source: (counts.probed, counts.answered, counts.failures) for source, counts in report.sources.items()} == {
+        "greenhouse": (2, 0, {"HTTP 429": 1, "timeout": 1}),
+        "lever": (2, 0, {"HTTP 404": 1, "JSONDecodeError": 1}),
+        "ashby": (0, 0, {}),
+        "hrmos": (1, 0, {"ConnectError": 1}),
+    }
+
+
+async def test_greenhouse_probes_go_out_480_a_minute_across_crawls(session, monkeypatch):
+    events = []
+
+    async def sleep(delay: float) -> None:
+        events.append(delay)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        events.append(request.url.path)
+        return httpx.Response(200, json={"jobs": []})
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 1000.0)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        for crawl, tokens in {"CC-MAIN-2026-47": ["pace1", "pace2", "pace3"], "CC-MAIN-2026-43": ["pace4"]}.items():
+            found = [discover.FoundBoard("greenhouse", token, crawl) for token in tokens]
+            await discover.probe_new(session, client, found, Report())
+
+    assert events == [
+        0, "/v1/boards/pace1/jobs",
+        0.125, "/v1/boards/pace2/jobs",
+        0.25, "/v1/boards/pace3/jobs",
+        0.375, "/v1/boards/pace4/jobs",
+    ]
+
+
+def test_the_printed_report_says_why_probes_failed(capsys):
+    report = Report(crawls_read=["CC-MAIN-2026-51"])
+    report.sources["greenhouse"] = SourceReport(
+        found=9, probed=8, answered=2, failures=Counter({"timeout": 1, "HTTP 404": 2, "HTTP 429": 3}), with_candidates=1, candidates=4
+    )
+
+    discover.show(report, dry_run=True)
+
+    assert capsys.readouterr().out.splitlines() == [
+        "read 1 crawls in full: CC-MAIN-2026-51",
+        "greenhouse: 9 tokens found, 8 probed, 2 answered, 6 failed (HTTP 429: 3, HTTP 404: 2, timeout: 1), 1 boards with candidates, 4 candidates",
+        "lever: 0 tokens found, 0 probed, 0 answered, 0 failed, 0 boards with candidates, 0 candidates",
+        "ashby: 0 tokens found, 0 probed, 0 answered, 0 failed, 0 boards with candidates, 0 candidates",
+        "hrmos: 0 tokens found, 0 probed, 0 answered, 0 failed, 0 boards with candidates, 0 candidates",
+    ]
 
 
 def snapshot(session) -> list[tuple]:

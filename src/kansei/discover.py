@@ -3,11 +3,13 @@ import asyncio
 import gzip
 import json
 import zlib
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
+from weakref import WeakKeyDictionary
 
 import httpx
 from bs4 import BeautifulSoup
@@ -15,7 +17,7 @@ from sqlalchemy import Row, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from kansei import JobPosting, board_client, board_jobs, is_candidate
+from kansei import BOARD_ERRORS, JobPosting, board_client, is_candidate, read_board
 from kansei.config import settings
 from kansei.db import Board, Crawl, engine
 from kansei.sources import (
@@ -50,6 +52,7 @@ class SourceReport:
     found: int = 0
     probed: int = 0
     answered: int = 0
+    failures: Counter[str] = field(default_factory=Counter)
     with_candidates: int = 0
     candidates: int = 0
     discovered: int = 0
@@ -206,11 +209,8 @@ def put_on_kansei(session: Session, answered: list[FoundBoard], report: Report) 
             report.sources[source].brought_back += 1
 
 
-async def hrmos_listing(client: httpx.AsyncClient, token: str) -> list[JobPosting] | None:
-    try:
-        page = await hrmos_get(client, HRMOS_BOARD.format(token=token))
-    except httpx.HTTPError:
-        return None
+async def hrmos_listing(client: httpx.AsyncClient, token: str) -> list[JobPosting]:
+    page = await hrmos_get(client, HRMOS_BOARD.format(token=token))
     headlines = hrmos_headlines(BeautifulSoup(page, "html.parser"), token)
     return [
         JobPosting(
@@ -227,11 +227,41 @@ async def hrmos_listing(client: httpx.AsyncClient, token: str) -> list[JobPostin
     ]
 
 
-async def probe(client: httpx.AsyncClient, limit: asyncio.Semaphore, source: str, token: str) -> list[JobPosting] | None:
+def failure_reason(error: Exception) -> str:
+    match error:
+        case httpx.HTTPStatusError():
+            return f"HTTP {error.response.status_code}"
+        case httpx.TimeoutException():
+            return "timeout"
+        case _:
+            return type(error).__name__
+
+
+# Greenhouse answers 429 past 500 requests a minute from one address, so discovery sends 480.
+GREENHOUSE_INTERVAL = 60 / 480
+# Keyed by client so the pace holds from one crawl to the next.
+GREENHOUSE_NEXT_TURN: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+
+
+async def greenhouse_turn(client: httpx.AsyncClient) -> None:
+    now = asyncio.get_running_loop().time()
+    turn = max(now, GREENHOUSE_NEXT_TURN.get(client, now))
+    GREENHOUSE_NEXT_TURN[client] = turn + GREENHOUSE_INTERVAL
+    await asyncio.sleep(turn - now)
+
+
+async def probe(
+    client: httpx.AsyncClient, limit: asyncio.Semaphore, source: str, token: str
+) -> list[JobPosting] | Exception:
     async with limit:
-        if source == "hrmos":
-            return await hrmos_listing(client, token)
-        return await board_jobs(client, source, token)
+        try:
+            if source == "hrmos":
+                return await hrmos_listing(client, token)
+            if source == "greenhouse":
+                await greenhouse_turn(client)
+            return await read_board(client, source, token)
+        except BOARD_ERRORS as error:
+            return error
 
 
 async def probe_new(
@@ -249,13 +279,14 @@ async def probe_new(
     for board in found:
         report.sources[board.source].found += 1
     answered = []
-    for board, jobs in zip(to_probe, results, strict=True):
+    for board, result in zip(to_probe, results, strict=True):
         counts = report.sources[board.source]
         counts.probed += 1
-        if jobs is None:
+        if isinstance(result, Exception):
+            counts.failures[failure_reason(result)] += 1
             continue
         answered.append(board)
-        candidates = sum(is_candidate(job) for job in jobs)
+        candidates = sum(is_candidate(job) for job in result)
         counts.answered += 1
         counts.with_candidates += candidates > 0
         counts.candidates += candidates
@@ -297,8 +328,10 @@ def show(report: Report, dry_run: bool) -> None:
     for crawl, hosts in report.crawls_incomplete.items():
         print(f"  incomplete {crawl}: reading {', '.join(hosts)} kept failing")
     for source, counts in report.sources.items():
+        reasons = ", ".join(f"{reason}: {count}" for reason, count in counts.failures.most_common())
         print(
             f"{source}: {counts.found} tokens found, {counts.probed} probed, {counts.answered} answered, "
+            f"{counts.failures.total()} failed{f' ({reasons})' if reasons else ''}, "
             f"{counts.with_candidates} boards with candidates, {counts.candidates} candidates"
             + ("" if dry_run else f", {counts.discovered} discovered, {counts.brought_back} brought back")
         )

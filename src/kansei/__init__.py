@@ -221,12 +221,18 @@ def validate(jobs: list[dict]) -> tuple[list[JobPosting], list[tuple[int, str]]]
     return passed, failed
 
 
+BOARD_ERRORS = (httpx.HTTPError, ValueError, KeyError, TypeError)
+
+
+async def read_board(client: httpx.AsyncClient, source: str, token: str) -> list[JobPosting]:
+    return validate(await SOURCES[source](client, token))[0]
+
+
 async def board_jobs(client: httpx.AsyncClient, source: str, token: str) -> list[JobPosting] | None:
     try:
-        jobs = await SOURCES[source](client, token)
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return await read_board(client, source, token)
+    except BOARD_ERRORS:
         return None
-    return validate(jobs)[0]
 
 
 class HrmosPosting(NamedTuple):
