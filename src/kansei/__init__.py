@@ -510,8 +510,13 @@ async def extract_batch(
 
 
 async def amain() -> None:
-    async with board_client() as client:
-        await ingest(client)
+    # The lock lasts as long as this transaction, so Postgres drops it if the run dies.
+    with Session(engine) as session, session.begin():
+        if not session.scalar(select(func.pg_try_advisory_xact_lock(func.hashtextextended("ingest", 0)))):
+            print("another ingest run is still going, so this one stops without fetching anything")
+            return
+        async with board_client() as client:
+            await ingest(client)
 
 
 async def ingest(client: httpx.AsyncClient) -> None:
