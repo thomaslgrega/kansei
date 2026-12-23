@@ -22,6 +22,14 @@ def test_save_postings_updates_a_posting_it_has_seen_before(session, make_postin
     assert rows[0].first_seen_at == monday
     assert rows[0].last_seen_at == tuesday
 
+def test_save_postings_saves_more_rows_than_one_statement_can_hold(session, make_posting):
+    urls = [f"https://example.com/{n}" for n in range(7000)]
+
+    ids = save_postings(session, [make_posting(url=url) for url in urls], datetime(2026, 10, 5, tzinfo=UTC))
+
+    assert list(ids) == urls
+
+
 def test_save_postings_doesnt_crash_on_empty_postings(session, make_posting):
     monday = datetime(2026, 10, 5, tzinfo=UTC)
     save_postings(session, [], monday)

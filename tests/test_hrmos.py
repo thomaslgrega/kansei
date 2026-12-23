@@ -1,10 +1,14 @@
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from sqlalchemy import delete, select
 
-from kansei import is_candidate, model_input, validate
+import kansei
+from kansei import HrmosPosting, is_candidate, model_input, pages_to_open, validate
+from kansei.db import Board, HrmosPage, Posting
 from kansei.sources import fetch_board_name, fetch_hrmos
 
 BOARD = "https://hrmos.co/pages/acme/jobs"
@@ -266,3 +270,227 @@ async def test_fetch_hrmos_keeps_at_most_four_requests_open_across_boards():
 
     assert [len(jobs) for jobs in jobs_per_board] == [6, 6]
     assert most_open == 4
+
+
+NOW = datetime(2026, 12, 23, 9, 0, 5, tzinfo=UTC)
+
+LISTED = [
+    HrmosPosting("acme", "1", "SREエンジニア"),
+    HrmosPosting("acme", "2", "QAエンジニア"),
+    HrmosPosting("acme", "3", "iOSエンジニア"),
+    HrmosPosting("acme", "4", "MLエンジニア"),
+    HrmosPosting("globex", "5", "Webエンジニア"),
+    HrmosPosting("globex", "6", "【急募】データエンジニア"),
+    HrmosPosting("initech", "7", "組込エンジニア"),
+]
+
+
+def page(token: str, job_id: str, headline: str, hours_ago: int) -> HrmosPage:
+    url = f"https://hrmos.co/pages/{token}/jobs/{job_id}"
+    return HrmosPage(url=url, headline=headline, read_at=NOW - timedelta(hours=hours_ago))
+
+
+@pytest.mark.parametrize(
+    ("cap", "opened"),
+    [
+        pytest.param(0, [], id="none"),
+        pytest.param(3, ["2", "6", "3"], id="cut among the new and changed"),
+        pytest.param(5, ["2", "6", "3", "4", "7"], id="cut among the oldest"),
+        pytest.param(100, ["2", "6", "3", "4", "7", "1", "5"], id="everything"),
+    ],
+)
+def test_pages_to_open_takes_new_and_changed_in_turn_across_boards_then_the_oldest(cap, opened):
+    pages = [
+        page("acme", "1", "SREエンジニア", hours_ago=2),
+        page("globex", "5", "Webエンジニア", hours_ago=1),
+        page("globex", "6", "データエンジニア", hours_ago=1),
+        page("initech", "7", "組込エンジニア", hours_ago=9),
+    ]
+
+    assert [posting.id for posting in pages_to_open(LISTED, {page.url: page for page in pages}, cap)] == opened
+
+
+class Ingest:
+    """Runs the whole ingest on the test's connection, against a fake HRMOS."""
+
+    def __init__(self, session, monkeypatch) -> None:
+        self.session = session
+        self.monkeypatch = monkeypatch
+        self.hrmos = FakeHrmos({})
+        session.execute(delete(Board))
+        session.commit()
+        monkeypatch.setattr(kansei, "engine", session.connection())
+        monkeypatch.setattr(kansei.settings, "llm_max_postings", 0)
+        monkeypatch.setattr(
+            kansei, "board_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(self.hrmos.handle))
+        )
+
+    async def run(
+        self, pages: dict[str, str], cap: int = 1000, boards: tuple[str, ...] | None = ("hrmos:acme",)
+    ) -> None:
+        self.hrmos = FakeHrmos(pages)
+        self.monkeypatch.setattr(kansei.settings, "boards", boards and list(boards))
+        self.monkeypatch.setattr(kansei.settings, "hrmos_pages_per_run", cap)
+        self.started = datetime.now(UTC)
+        await kansei.amain()
+        self.session.expire_all()
+
+    def postings(self) -> list[tuple[str, str, str, bool]]:
+        """Each saved posting's title, location and headline, and whether the last run saw it."""
+        rows = self.session.scalars(select(Posting).where(Posting.source == "hrmos").order_by(Posting.url))
+        return [(row.title, row.location, row.headline, row.last_seen_at >= self.started) for row in rows]
+
+    def pages(self) -> list[tuple[str, str, bool]]:
+        """Each recorded page's job ID and headline, and whether the last run stamped it."""
+        rows = self.session.scalars(select(HrmosPage).order_by(HrmosPage.url))
+        return [(row.url.removeprefix(f"{BOARD}/"), row.headline, row.read_at >= self.started) for row in rows]
+
+
+@pytest.fixture
+def ingest(session, monkeypatch):
+    return Ingest(session, monkeypatch)
+
+
+SRE = {BOARD: board_page({"101": "SREエンジニア"}), f"{BOARD}/101": job_page("SRE")}
+
+
+async def test_the_ingest_records_every_page_it_opens_and_saves_the_candidates(ingest):
+    await ingest.run({
+        BOARD: board_page({"101": "SREエンジニア", "102": "【US】エンジニア", "103": "経理"}),
+        f"{BOARD}/101": job_page("SRE"),
+        f"{BOARD}/102": job_page("Engineer", job_location=[address("California", "San Francisco")]),
+    })
+
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
+    assert ingest.pages() == [("101", "SREエンジニア", True), ("102", "【US】エンジニア", True)]
+
+
+async def test_a_posting_the_ingest_does_not_open_stays_listed_from_its_row_and_skips_extraction(ingest, capsys):
+    await ingest.run(SRE)
+    posted_at = ingest.session.scalar(select(Posting.posted_at).where(Posting.source == "hrmos"))
+    capsys.readouterr()
+
+    await ingest.run(SRE, cap=0)
+
+    assert ingest.hrmos.requested == [BOARD]
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
+    assert ingest.session.scalar(select(Posting.posted_at).where(Posting.source == "hrmos")) == posted_at
+    assert ingest.pages() == [("101", "SREエンジニア", False)]
+    prompt_sha, _ = kansei.prompt_snapshot()
+    [line] = [line for line in capsys.readouterr().out.splitlines() if " candidates, " in line]
+    assert line == (
+        "1 candidates, 1 kept from their rows, 0 already extracted with "
+        f"{kansei.settings.openai_model} and prompt {prompt_sha}, 0 need the model, sending 0 "
+        f"(LLM_MAX_POSTINGS=0, {kansei.settings.llm_daily_limit} of "
+        f"LLM_DAILY_LIMIT={kansei.settings.llm_daily_limit} unused in the last 24 hours)"
+    )
+
+
+async def test_a_new_posting_past_the_cap_is_saved_once_a_later_run_opens_it(ingest):
+    pages = {
+        BOARD: board_page({"101": "SREエンジニア", "102": "QAエンジニア"}),
+        f"{BOARD}/101": job_page("SRE"),
+        f"{BOARD}/102": job_page("QA"),
+    }
+    await ingest.run(pages, cap=1)
+
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
+    assert ingest.pages() == [("101", "SREエンジニア", True)]
+
+    await ingest.run(pages, cap=1)
+
+    assert ingest.hrmos.requested == [BOARD, f"{BOARD}/102"]
+    assert ingest.postings() == [
+        ("SRE", "東京都 港区", "SREエンジニア", True),
+        ("QA", "東京都 港区", "QAエンジニア", True),
+    ]
+
+
+async def test_a_failed_refresh_is_stamped_and_keeps_the_stored_posting(ingest):
+    await ingest.run(SRE)
+
+    await ingest.run({BOARD: SRE[BOARD]})
+
+    assert ingest.hrmos.requested == [BOARD, f"{BOARD}/101"]
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
+    assert ingest.pages() == [("101", "SREエンジニア", True)]
+
+
+async def test_a_changed_posting_whose_page_fails_still_counts_as_changed(ingest):
+    await ingest.run(SRE)
+
+    await ingest.run({BOARD: board_page({"101": "【急募】SREエンジニア"})})
+
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
+    assert ingest.pages() == [("101", "SREエンジニア", True)]
+
+
+async def test_a_new_page_that_fails_is_not_recorded_and_comes_first_next_run(ingest):
+    listing = {BOARD: board_page({"101": "SREエンジニア", "102": "QAエンジニア"})}
+    await ingest.run(listing | {f"{BOARD}/101": job_page("SRE")})
+
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
+    assert ingest.pages() == [("101", "SREエンジニア", True)]
+
+    await ingest.run(listing | {f"{BOARD}/102": job_page("QA")}, cap=1)
+
+    assert ingest.hrmos.requested == [BOARD, f"{BOARD}/102"]
+    assert ingest.pages() == [("101", "SREエンジニア", False), ("102", "QAエンジニア", True)]
+
+
+async def test_a_posting_that_stopped_being_a_candidate_is_not_seen_again_until_its_page_says_so(ingest):
+    abroad = {
+        BOARD: SRE[BOARD],
+        f"{BOARD}/101": job_page("SRE", job_location=[address("California", "San Francisco")]),
+    }
+    await ingest.run(SRE)
+    await ingest.run(abroad)
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", False)]
+
+    await ingest.run(abroad, cap=0)
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", False)]
+
+    await ingest.run({BOARD: SRE[BOARD]})
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", False)]
+
+    await ingest.run(SRE)
+    assert ingest.postings() == [("SRE", "東京都 港区", "SREエンジニア", True)]
+
+
+async def test_each_run_reports_its_hrmos_reads_in_one_line(ingest, capsys):
+    await ingest.run(SRE)
+    capsys.readouterr()
+
+    await ingest.run({
+        BOARD: board_page({"101": "【急募】SREエンジニア", "102": "QAエンジニア"}, pages=(2,)),
+        f"{BOARD}?page=2": board_page({"103": "iOSエンジニア", "104": "MLエンジニア"}, pages=(1,)),
+        f"{BOARD}/101": job_page("SRE"),
+        f"{BOARD}/102": job_page("QA"),
+    }, cap=2, boards=("hrmos:acme", "hrmos:closed"))
+
+    assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("hrmos:")] == [
+        "hrmos: 1 boards, 2 listing pages, 2 job pages opened (1 new, 1 refreshed), 2 new postings left waiting"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("globex_pages", "cap"),
+    [
+        pytest.param({"https://hrmos.co/pages/globex/jobs/201": job_page("QA")}, 1, id="left waiting"),
+        pytest.param({}, 2, id="failed"),
+    ],
+)
+async def test_a_board_with_a_new_posting_not_read_yet_is_read_again_next_run(ingest, globex_pages, cap):
+    globex = "https://hrmos.co/pages/globex/jobs"
+    initech = "https://hrmos.co/pages/initech/jobs"
+    for token in ("acme", "globex", "initech"):
+        ingest.session.add(Board(source="hrmos", token=token, name=token, logo_url="https://example.com/logo.png"))
+        ingest.session.flush()
+    ingest.session.commit()
+
+    await ingest.run(SRE | globex_pages | {
+        globex: board_page({"201": "QAエンジニア"}).replace(BOARD, globex),
+        initech: board_page({"301": "経理"}).replace(BOARD, initech),
+    }, cap=cap, boards=None)
+
+    assert kansei.boards_to_fetch(ingest.session, datetime.now(UTC)) == ["hrmos:acme", "hrmos:globex"]

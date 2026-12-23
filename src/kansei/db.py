@@ -189,6 +189,16 @@ class Crawl(Base):
     read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class HrmosPage(Base):
+    """An HRMOS job page the ingest opened, whether or not its posting is a candidate."""
+
+    __tablename__ = "hrmos_pages"
+
+    url: Mapped[str] = mapped_column(primary_key=True)
+    headline: Mapped[str]
+    read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class RateLimit(Base):
     __tablename__ = "rate_limits"
 

@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from html.parser import HTMLParser
+from typing import NamedTuple
 from urllib.parse import parse_qs, urljoin, urlsplit
 from weakref import WeakKeyDictionary
 
@@ -275,7 +276,12 @@ def links_to_page(soup: BeautifulSoup, page: int) -> bool:
     )
 
 
-async def fetch_hrmos(client: httpx.AsyncClient, token: str) -> list[dict]:
+class HrmosListing(NamedTuple):
+    engineering_headlines: dict[str, str]
+    pages: int
+
+
+async def fetch_hrmos_listing(client: httpx.AsyncClient, token: str) -> HrmosListing:
     first_page = HRMOS_BOARD.format(token=token)
     url: str | None = first_page
     headlines: dict[str, str] = {}
@@ -285,9 +291,14 @@ async def fetch_hrmos(client: httpx.AsyncClient, token: str) -> list[dict]:
         headlines |= hrmos_headlines(listing, token)
         page_number += 1
         url = f"{first_page}?page={page_number}" if links_to_page(listing, page_number) else None
-    to_open = {job_id: headline for job_id, headline in headlines.items() if is_engineering(headline)}
+    engineering = {job_id: headline for job_id, headline in headlines.items() if is_engineering(headline)}
+    return HrmosListing(engineering, page_number - 1)
+
+
+async def fetch_hrmos(client: httpx.AsyncClient, token: str) -> list[dict]:
+    listing = await fetch_hrmos_listing(client, token)
     return list(await asyncio.gather(
-        *(fetch_hrmos_job(client, token, job_id, headline) for job_id, headline in to_open.items())
+        *(fetch_hrmos_job(client, token, job_id, headline) for job_id, headline in listing.engineering_headlines.items())
     ))
 
 
