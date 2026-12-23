@@ -510,7 +510,6 @@ async def extract_batch(
 
 
 async def amain() -> None:
-    # One client for the whole run, so every phase shares Greenhouse's pace.
     async with board_client() as client:
         await ingest(client)
 
@@ -518,7 +517,7 @@ async def amain() -> None:
 async def ingest(client: httpx.AsyncClient) -> None:
     now = datetime.now(UTC)
     with Session(engine) as session:
-        to_backfill = boards_to_backfill(session, now, settings.names_and_logos_per_run)
+        to_backfill = boards_to_backfill(session, now, settings.name_and_logo_boards_per_run)
     names, logos = await asyncio.gather(
         fetch_board_names(client, to_backfill), fetch_board_logos(client, to_backfill)
     )

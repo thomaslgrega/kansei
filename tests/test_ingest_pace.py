@@ -14,6 +14,7 @@ JOB = {
     "updated_at": "2026-12-01T00:00:00Z",
     "location": {"name": "Tokyo, Japan"},
 }
+REAL_SLEEP = asyncio.sleep
 PAGES = {
     "https://boards-api.greenhouse.io/v1/boards/pace1/jobs": {"jobs": [JOB]},
     "https://boards-api.greenhouse.io/v1/boards/pace1/jobs/1": {"content": "Build things."},
@@ -67,7 +68,7 @@ async def test_a_run_sends_all_its_greenhouse_requests_at_one_pace_of_480_a_minu
 
 
 async def test_a_run_past_its_name_and_logo_cap_still_reads_every_board(events, monkeypatch):
-    monkeypatch.setattr(kansei.settings, "names_and_logos_per_run", 1)
+    monkeypatch.setattr(kansei.settings, "name_and_logo_boards_per_run", 1)
 
     await kansei.amain()
 
@@ -79,6 +80,31 @@ async def test_a_run_past_its_name_and_logo_cap_still_reads_every_board(events, 
         "https://boards-api.greenhouse.io/v1/boards/pace2/jobs",
         "https://boards-api.greenhouse.io/v1/boards/pace1/jobs/1",
     ]
+
+
+async def test_a_request_takes_its_turn_only_once_one_of_the_20_before_it_is_done(events, monkeypatch):
+    answer = asyncio.Event()
+    requested, turns_at_the_20th = [], []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        if len(requested) == 20:
+            for _ in range(100):
+                await REAL_SLEEP(0)
+            turns_at_the_20th.append(len(events))
+            answer.set()
+        await answer.wait()
+        return httpx.Response(200, json={"jobs": []})
+
+    tokens = [f"slow{n}" for n in range(25)]
+    monkeypatch.setattr(kansei.settings, "name_and_logo_boards_per_run", 0)
+    monkeypatch.setattr(kansei.settings, "boards", [f"greenhouse:{token}" for token in tokens])
+    monkeypatch.setattr(kansei, "board_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+
+    await kansei.amain()
+
+    assert turns_at_the_20th == [20]
+    assert requested == [f"/v1/boards/{token}/jobs" for token in tokens]
 
 
 async def test_greenhouse_requests_queue_for_their_own_connections(monkeypatch):
