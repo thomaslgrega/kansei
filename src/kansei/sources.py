@@ -331,6 +331,8 @@ async def fetch_hrmos_listing(client: httpx.AsyncClient, token: str) -> HrmosLis
         headlines |= hrmos_headlines(listing, token)
         page_number += 1
         url = f"{first_page}?page={page_number}" if links_to_page(listing, page_number) else None
+        # The next page can wait minutes behind other boards, and a parsed page takes megabytes.
+        del listing
     engineering = {job_id: headline for job_id, headline in headlines.items() if is_engineering(headline)}
     return HrmosListing(engineering, page_number - 1)
 
