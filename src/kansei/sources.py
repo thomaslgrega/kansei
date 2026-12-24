@@ -3,6 +3,8 @@ import html
 import json
 import re
 import unicodedata
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 from typing import NamedTuple
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -221,6 +223,14 @@ def from_url(page: str, url: str) -> dict:
     }
 
 
+async def get_json(client: httpx.AsyncClient, url: str) -> dict | list:
+    # Streamed, because a response that has read its body keeps it until a garbage collection.
+    async with client.stream("GET", url) as response:
+        response.raise_for_status()
+        body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    return json.loads(body)
+
+
 # Greenhouse answers 429 past 500 requests a minute from one address, so kansei sends 480.
 GREENHOUSE_INTERVAL = 60 / 480
 GREENHOUSE_CONCURRENCY = 20
@@ -236,32 +246,35 @@ async def greenhouse_turn(client: httpx.AsyncClient) -> None:
     await asyncio.sleep(turn - now)
 
 
-async def greenhouse_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
+@asynccontextmanager
+async def greenhouse_slot(client: httpx.AsyncClient) -> AsyncIterator[None]:
     limit = GREENHOUSE_LIMITS.setdefault(client, asyncio.Semaphore(GREENHOUSE_CONCURRENCY))
     # The turn comes after the slot, so requests can't pile up past their turns and leave in a burst.
     async with limit:
         await greenhouse_turn(client)
+        yield
+
+
+async def greenhouse_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    async with greenhouse_slot(client):
         response = await client.get(url)
     response.raise_for_status()
     return response
 
 
+async def greenhouse_json(client: httpx.AsyncClient, url: str) -> dict:
+    async with greenhouse_slot(client):
+        return await get_json(client, url)
+
+
 async def fetch_posting(client: httpx.AsyncClient, token: str, job_id: str) -> str:
-    response = await greenhouse_get(client, GREENHOUSE_JOB.format(token=token, job_id=job_id))
-    return html_to_text(html.unescape(response.json()["content"]))
+    posting = await greenhouse_json(client, GREENHOUSE_JOB.format(token=token, job_id=job_id))
+    return html_to_text(html.unescape(posting["content"]))
 
 
 async def fetch_greenhouse(client: httpx.AsyncClient, token: str) -> list[dict]:
-    response = await greenhouse_get(client, GREENHOUSE_BOARD.format(token=token))
-    return [from_greenhouse(raw, token) for raw in response.json()["jobs"]]
-
-
-async def get_json(client: httpx.AsyncClient, url: str) -> dict | list:
-    # Streamed, because a response that has read its body keeps it until a garbage collection.
-    async with client.stream("GET", url) as response:
-        response.raise_for_status()
-        body = b"".join([chunk async for chunk in response.aiter_bytes()])
-    return json.loads(body)
+    board = await greenhouse_json(client, GREENHOUSE_BOARD.format(token=token))
+    return [from_greenhouse(raw, token) for raw in board["jobs"]]
 
 
 async def fetch_lever(client: httpx.AsyncClient, token: str) -> list[dict]:

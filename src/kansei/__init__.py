@@ -256,12 +256,16 @@ class BoardRead(NamedTuple):
     failed: int
 
 
+def keep_candidates(passed: list[JobPosting], failed: int) -> BoardRead:
+    return BoardRead([job for job in passed if is_candidate(job)], len(passed), failed)
+
+
 def keeping_candidates(
     fetch: Callable[[httpx.AsyncClient, str], Awaitable[list[dict]]],
 ) -> Callable[[httpx.AsyncClient, str], Awaitable[BoardRead]]:
     async def read(client: httpx.AsyncClient, token: str) -> BoardRead:
         passed, failed = validate(await fetch(client, token))
-        return BoardRead([job for job in passed if is_candidate(job)], len(passed), len(failed))
+        return keep_candidates(passed, len(failed))
 
     return read
 
@@ -572,12 +576,8 @@ async def ingest(client: httpx.AsyncClient) -> None:
     total_failed = len(hrmos.opened) - len(hrmos.fetched)
     candidates: list[JobPosting] = []
 
-    for board, read in boards.items():
-        if board in hrmos.by_board:
-            jobs = hrmos.jobs(board)
-            total_passed += len(jobs)
-            candidates += [job for job in jobs if is_candidate(job)]
-            continue
+    for board, result in boards.items():
+        read = keep_candidates(hrmos.jobs(board), failed=0) if board in hrmos.by_board else result
         total_passed += read.passed
         total_failed += read.failed
         candidates += read.candidates

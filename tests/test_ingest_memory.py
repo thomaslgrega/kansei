@@ -33,20 +33,20 @@ INVALID = ashby_job("4", "Software Engineer", jobUrl="not-a-url")
 
 @pytest.fixture
 def run(session, monkeypatch):
-    """Runs the ingest and returns how many texts it still holds once the Ashby board is read."""
+    """Runs the ingest and returns how many texts it still holds once the board is read."""
     monkeypatch.setattr(kansei, "engine", session.connection())
-    monkeypatch.setattr(kansei.settings, "boards", ["ashby:memory1", "greenhouse:memory2"])
     monkeypatch.setattr(kansei.settings, "name_and_logo_boards_per_run", 0)
     monkeypatch.setattr(kansei.settings, "llm_max_postings", 0)
 
-    async def run(jobs: list[dict]) -> int:
+    async def run(jobs: list[dict], source: str = "ashby") -> int:
+        monkeypatch.setattr(kansei.settings, "boards", [f"{source}:memory1", "greenhouse:memory2"])
         held = []
 
         async def board() -> AsyncIterator[bytes]:
             yield json.dumps({"jobs": jobs}).encode()
 
         async def handle(request: httpx.Request) -> httpx.Response:
-            if request.url.host == "api.ashbyhq.com":
+            if "memory1" in request.url.path:
                 return httpx.Response(200, content=board())
             for _ in range(100):
                 await asyncio.sleep(0)
@@ -77,6 +77,19 @@ async def test_a_run_holds_only_a_boards_candidates_once_it_is_read_and_still_co
     assert lines[0].startswith("4 jobs from 2/2 boards in ")
     assert lines[1] == "3 validated, 1 invalid"
     assert lines[3].startswith("1 candidates, ")
+
+
+async def test_a_run_holds_nothing_of_a_greenhouse_board_without_candidates(run):
+    job = {
+        "id": 1,
+        "title": "Account Executive",
+        "absolute_url": "https://job-boards.greenhouse.io/memory1/jobs/1",
+        "updated_at": "2026-12-01T00:00:00Z",
+        "location": {"name": "Tokyo, Japan"},
+        "metadata": TEXT,
+    }
+
+    assert await run([job], source="greenhouse") == 0
 
 
 async def test_a_run_holds_nothing_of_a_board_whose_read_fails(run, capsys):
