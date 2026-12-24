@@ -1,15 +1,22 @@
 import asyncio
+import gc
 import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 from sqlalchemy import delete, select
 
 import kansei
 from kansei import HrmosPosting, is_candidate, model_input, pages_to_open, validate
 from kansei.db import Board, HrmosPage, Posting
-from kansei.sources import fetch_board_name, fetch_hrmos
+from kansei.sources import (
+    HrmosListing,
+    fetch_board_name,
+    fetch_hrmos,
+    fetch_hrmos_listing,
+)
 
 BOARD = "https://hrmos.co/pages/acme/jobs"
 TOKYO = [{"@type": "Place", "address": {
@@ -230,6 +237,26 @@ async def test_fetch_hrmos_reads_every_board_page():
     assert hrmos.requested == [
         BOARD, f"{BOARD}?page=2", f"{BOARD}?page=3", f"{BOARD}/101", f"{BOARD}/102", f"{BOARD}/103",
     ]
+
+
+async def test_a_board_waiting_for_its_next_listing_page_holds_no_parsed_page():
+    hrmos = FakeHrmos({
+        BOARD: board_page({"101": "SREエンジニア"}, pages=(2, 3)),
+        f"{BOARD}?page=2": board_page({"102": "QAエンジニア"}, pages=(1, 3)),
+        f"{BOARD}?page=3": board_page({"103": "iOSエンジニア"}, pages=(1, 2)),
+    })
+    held = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        gc.collect()
+        held.append(sum(type(thing) is BeautifulSoup for thing in gc.get_objects()))
+        return hrmos.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        listing = await fetch_hrmos_listing(client, "acme")
+
+    assert listing == HrmosListing({"101": "SREエンジニア", "102": "QAエンジニア", "103": "iOSエンジニア"}, 3)
+    assert held == [0, 0, 0]
 
 
 async def test_fetch_hrmos_opens_job_pages_only_for_engineering_headlines():
