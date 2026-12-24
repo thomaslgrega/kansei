@@ -256,16 +256,21 @@ async def fetch_greenhouse(client: httpx.AsyncClient, token: str) -> list[dict]:
     return [from_greenhouse(raw, token) for raw in response.json()["jobs"]]
 
 
+async def get_json(client: httpx.AsyncClient, url: str) -> dict | list:
+    # Streamed, because a response that has read its body keeps it until a garbage collection.
+    async with client.stream("GET", url) as response:
+        response.raise_for_status()
+        body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    return json.loads(body)
+
+
 async def fetch_lever(client: httpx.AsyncClient, token: str) -> list[dict]:
-    response = await client.get(LEVER_BOARD.format(token=token))
-    response.raise_for_status()
-    return [from_lever(raw, token) for raw in response.json()]
+    return [from_lever(raw, token) for raw in await get_json(client, LEVER_BOARD.format(token=token))]
 
 
 async def fetch_ashby(client: httpx.AsyncClient, token: str) -> list[dict]:
-    response = await client.get(ASHBY_BOARD.format(token=token))
-    response.raise_for_status()
-    return [from_ashby(raw, token) for raw in response.json()["jobs"]]
+    board = await get_json(client, ASHBY_BOARD.format(token=token))
+    return [from_ashby(raw, token) for raw in board["jobs"]]
 
 
 HRMOS_CONCURRENCY = 4

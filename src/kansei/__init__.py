@@ -224,12 +224,13 @@ async def fetch_boards[T](
     boards: list[str],
     sources: dict[str, Callable[[httpx.AsyncClient, str], Awaitable[T]]],
 ) -> dict[str, T | Exception]:
-    parsed = [board.split(":", 1) for board in boards]
-    results = await asyncio.gather(
-        *(sources[source](client, token) for source, token in parsed),
-        return_exceptions=True,
-    )
-    return dict(zip(boards, results))
+    async def read(board: str) -> T | Exception:
+        source, token = board.split(":", 1)
+        [result] = await asyncio.gather(sources[source](client, token), return_exceptions=True)
+        # A failed read's traceback would keep the board's whole response in memory.
+        return result.with_traceback(None) if isinstance(result, Exception) else result
+
+    return dict(zip(boards, await asyncio.gather(*(read(board) for board in boards))))
 
 
 async def fetch_all(boards: list[str]) -> dict[str, list[dict] | Exception]:
@@ -245,6 +246,24 @@ def validate(jobs: list[dict]) -> tuple[list[JobPosting], list[tuple[int, str]]]
         except ValidationError as exc:
             failed.append((job.get("id", "unknown"), exc.errors()[0]["msg"]))
     return passed, failed
+
+
+class BoardRead(NamedTuple):
+    """One board's candidates, and how many of all its postings passed validation and failed it."""
+
+    candidates: list[JobPosting]
+    passed: int
+    failed: int
+
+
+def keeping_candidates(
+    fetch: Callable[[httpx.AsyncClient, str], Awaitable[list[dict]]],
+) -> Callable[[httpx.AsyncClient, str], Awaitable[BoardRead]]:
+    async def read(client: httpx.AsyncClient, token: str) -> BoardRead:
+        passed, failed = validate(await fetch(client, token))
+        return BoardRead([job for job in passed if is_candidate(job)], len(passed), len(failed))
+
+    return read
 
 
 BOARD_ERRORS = (httpx.HTTPError, ValueError, KeyError, TypeError)
@@ -536,7 +555,8 @@ async def ingest(client: httpx.AsyncClient) -> None:
     with Session(engine) as session:
         to_fetch = boards_to_fetch(session, now)
     started = time.perf_counter()
-    results = await fetch_boards(client, to_fetch, SOURCES | {"hrmos": fetch_hrmos_listing})
+    readers = {source: keeping_candidates(fetch) for source, fetch in SOURCES.items()}
+    results = await fetch_boards(client, to_fetch, readers | {"hrmos": fetch_hrmos_listing})
 
     boards = {t: r for t, r in results.items() if not isinstance(r, Exception)}
     failed = {t: r for t, r in results.items() if isinstance(r, Exception)}
@@ -548,18 +568,19 @@ async def ingest(client: httpx.AsyncClient) -> None:
     )
     elapsed = time.perf_counter() - started
 
+    total_passed = 0
     total_failed = len(hrmos.opened) - len(hrmos.fetched)
-    postings: list[JobPosting] = []
+    candidates: list[JobPosting] = []
 
-    for board, jobs in boards.items():
+    for board, read in boards.items():
         if board in hrmos.by_board:
-            postings += hrmos.jobs(board)
+            jobs = hrmos.jobs(board)
+            total_passed += len(jobs)
+            candidates += [job for job in jobs if is_candidate(job)]
             continue
-        passed_jobs, failed_jobs = validate(jobs)
-        postings += passed_jobs
-        total_failed += len(failed_jobs)
-    total_passed = len(postings)
-    candidates = [job for job in postings if is_candidate(job)]
+        total_passed += read.passed
+        total_failed += read.failed
+        candidates += read.candidates
 
     with Session(engine) as session, session.begin():
         gone = record_reads(session, results, now, hrmos.unfinished())
