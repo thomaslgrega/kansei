@@ -20,7 +20,7 @@ from kansei import (
     BOARD_ERRORS,
     JobPosting,
     board_client,
-    failed_count,
+    failure_summary,
     is_candidate,
     read_board,
 )
@@ -312,7 +312,7 @@ def show(report: Report, dry_run: bool) -> None:
     for source, counts in report.sources.items():
         print(
             f"{source}: {counts.found} tokens found, {counts.probed} probed, {counts.answered} answered, "
-            f"{failed_count(counts.failures)}, "
+            f"{failure_summary(counts.failures)}, "
             f"{counts.with_candidates} boards with candidates, {counts.candidates} candidates"
             + ("" if dry_run else f", {counts.discovered} discovered, {counts.brought_back} brought back")
         )

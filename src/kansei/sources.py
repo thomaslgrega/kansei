@@ -3,7 +3,7 @@ import html
 import json
 import re
 import unicodedata
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Awaitable, Collection
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 from typing import Literal, NamedTuple
@@ -258,7 +258,8 @@ class Pace:
 # Greenhouse answers 429 past 500 requests a minute from one address, so kansei sends 480.
 GREENHOUSE = Pace(per_minute=480, concurrency=20)
 # jobs.ashbyhq.com answers 429 past about 100 requests a minute; api.ashbyhq.com took 4,900 in one run.
-ASHBY_PAGES = Pace(per_minute=90, concurrency=4)
+# At 15 at once, even a run where every request times out keeps this pace.
+ASHBY_PAGES = Pace(per_minute=90, concurrency=15)
 
 
 async def greenhouse_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
@@ -384,6 +385,10 @@ async def lever_name(client: httpx.AsyncClient, token: str) -> str:
     return title.get_text() if title else ""
 
 
+class GraphQLError(ValueError):
+    pass
+
+
 async def ashby_organization(client: httpx.AsyncClient, token: str) -> dict:
     async with ASHBY_PAGES.slot(client):
         response = await client.post(ASHBY_GRAPHQL, json={
@@ -394,6 +399,8 @@ async def ashby_organization(client: httpx.AsyncClient, token: str) -> dict:
         })
     response.raise_for_status()
     body = response.json()
+    if isinstance(body, dict) and body.get("errors"):
+        raise GraphQLError(body["errors"])
     data = body.get("data") if isinstance(body, dict) else None
     organization = data.get("organization") if isinstance(data, dict) else None
     return organization if isinstance(organization, dict) else {}
@@ -462,19 +469,32 @@ def failure_reason(error: Exception) -> str:
             return type(error).__name__
 
 
-async def look_up(
+async def answer_or_error[T](answer: Awaitable[T]) -> T | Exception:
+    try:
+        return await answer
+    except (httpx.HTTPError, ValueError) as error:
+        return error
+
+
+async def names_and_logos_or_errors(
     client: httpx.AsyncClient, source: str, token: str, wanted: Collection[Detail]
-) -> dict[Detail, str | BaseException]:
+) -> dict[Detail, str | Exception]:
     if source == "ashby":
-        # One answer holds both, and Ashby limits how many it gives a minute.
-        [organization] = await asyncio.gather(ashby_organization(client, token), return_exceptions=True)
-        if isinstance(organization, BaseException):
+        organization = await answer_or_error(ashby_organization(client, token))
+        if isinstance(organization, Exception):
             return dict.fromkeys(wanted, organization)
         read = {"name": ashby_name, "logo": ashby_logo}
         return {detail: read[detail](organization) for detail in wanted}
     fetch = {"name": NAMES[source], "logo": LOGOS[source]}
-    answers = await asyncio.gather(*(fetch[detail](client, token) for detail in wanted), return_exceptions=True)
+    answers = await asyncio.gather(*(answer_or_error(fetch[detail](client, token)) for detail in wanted))
     return dict(zip(wanted, answers))
+
+
+def is_web_address(text: str) -> bool:
+    try:
+        return urlsplit(text).scheme in {"http", "https"}
+    except ValueError:
+        return False
 
 
 async def fetch_name_and_logo(
@@ -482,17 +502,16 @@ async def fetch_name_and_logo(
 ) -> NameAndLogo:
     found: dict[Detail, str] = {}
     failures: dict[Detail, str] = {}
-    for detail, answer in (await look_up(client, source, token, wanted)).items():
-        if isinstance(answer, (httpx.HTTPError, ValueError)):
+    for detail, answer in (await names_and_logos_or_errors(client, source, token, wanted)).items():
+        if isinstance(answer, Exception):
             failures[detail] = failure_reason(answer)
-        elif isinstance(answer, BaseException):
-            raise answer
         # The page puts the logo in an <img src>, so only a web address will do.
-        elif answer.strip() and (detail == "name" or urlsplit(answer.strip()).scheme in {"http", "https"}):
+        elif answer.strip() and (detail == "name" or is_web_address(answer.strip())):
             found[detail] = answer.strip()
         else:
             failures[detail] = f"no {detail}"
     return NameAndLogo(found.get("name"), found.get("logo"), failures)
+
 
 BOARD_HOSTS = {
     "boards.greenhouse.io": "greenhouse",

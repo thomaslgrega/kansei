@@ -44,6 +44,7 @@ from kansei.db import (
 )
 from kansei.llm import PostingFacts, cost_usd, extract, openai_client, prompt_snapshot
 from kansei.sources import (
+    ASHBY_PAGES,
     GREENHOUSE,
     HRMOS_JOB,
     SOURCES,
@@ -190,7 +191,7 @@ def save_names_and_logos(session: Session, found: dict[Board, NameAndLogo], now:
             )
 
 
-def failed_count(failures: Counter[str]) -> str:
+def failure_summary(failures: Counter[str]) -> str:
     reasons = ", ".join(f"{reason}: {count}" for reason, count in failures.most_common())
     return f"{failures.total()} failed{f' ({reasons})' if reasons else ''}"
 
@@ -203,7 +204,7 @@ def names_and_logos_report(found: dict[Board, NameAndLogo]) -> list[str]:
             got = sum(getattr(answer, detail) is not None for answer in answers)
             failures = Counter(answer.failures[detail] for answer in answers if detail in answer.failures)
             if got or failures:
-                lines.append(f"{source} {detail}s: {got} found, {failed_count(failures)}")
+                lines.append(f"{source} {detail}s: {got} found, {failure_summary(failures)}")
     return lines
 
 
@@ -212,11 +213,14 @@ def board_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=httpx.Timeout(settings.request_timeout, pool=None),
         limits=httpx.Limits(max_connections=settings.board_concurrency),
-        # Its own connections, so a Greenhouse request whose turn has come doesn't queue behind other sources.
+        # Its own connections, so a paced request whose turn has come doesn't queue behind other sources.
         mounts={
             "https://*.greenhouse.io": httpx.AsyncHTTPTransport(
                 limits=httpx.Limits(max_connections=GREENHOUSE.concurrency)
-            )
+            ),
+            "https://jobs.ashbyhq.com": httpx.AsyncHTTPTransport(
+                limits=httpx.Limits(max_connections=ASHBY_PAGES.concurrency)
+            ),
         },
     )
 

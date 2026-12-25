@@ -204,7 +204,7 @@ def test_the_database_accepts_every_board_source(session, source):
     assert session.execute(select(Board.source, Board.token)).all() == [(source, "a")]
 
 
-async def test_naming_fetches_only_unnamed_boards_and_keeps_failures_null(session):
+async def test_the_ingest_asks_only_for_what_each_board_is_missing_and_keeps_failures_null(session):
     session.execute(delete(Board))
     session.add_all([
         Board(source="greenhouse", token="anthropic", name="Anthropic"),

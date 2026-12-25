@@ -485,7 +485,7 @@ async def test_the_name_is_read_from_the_lever_page_title_not_og_title():
         ("greenhouse", httpx.Response(200, json={"name": 123}), "no name"),
         ("ashby", httpx.Response(200, json={"data": {"organization": None}}), "no name"),
         ("ashby", httpx.Response(200, json={"data": {"organization": {"name": ""}}}), "no name"),
-        ("ashby", httpx.Response(200, json={"data": None, "errors": [{"message": "Bad"}]}), "no name"),
+        ("ashby", httpx.Response(200, json={"data": None, "errors": [{"message": "Bad"}]}), "GraphQLError"),
         ("ashby", httpx.Response(200, json={"data": {"organization": {"name": 123}}}), "no name"),
         ("ashby", httpx.Response(200, json=["Acme"]), "no name"),
         ("ashby", httpx.Response(200, text="<html>Maintenance</html>"), "JSONDecodeError"),
@@ -626,6 +626,13 @@ def html_page(body: str) -> httpx.Response:
             html_page('<body><div class="main-header-logo"><img src="javascript:alert(1)"></div></body>'),
             None,
             id="lever logo that isn't an http URL",
+        ),
+        pytest.param(
+            "hrmos",
+            "https://hrmos.co/pages/acme/jobs",
+            html_page('<head><meta property="og:image" content="http://[acme"></head>'),
+            None,
+            id="hrmos logo that isn't a valid URL",
         ),
         pytest.param(
             "ashby",

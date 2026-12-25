@@ -87,6 +87,34 @@ async def test_a_run_asks_ashby_once_a_board_for_its_name_and_logo_at_90_a_minut
     ]
 
 
+async def test_ashby_timing_out_on_every_lookup_still_leaves_most_of_the_hour(monkeypatch):
+    clock, waiting = 0.0, []
+
+    async def sleep(delay: float) -> None:
+        done = asyncio.Event()
+        waiting.append((clock + delay, len(waiting), done))
+        await done.wait()
+
+    async def times_out(request: httpx.Request) -> httpx.Response:
+        await sleep(kansei.settings.request_timeout)
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    boards = [Board(source="ashby", token=f"slow{n}") for n in range(1000)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(times_out)) as client:
+        run = asyncio.create_task(kansei.fetch_names_and_logos(client, boards))
+        while not run.done():
+            for _ in range(20):
+                await REAL_SLEEP(0)
+            if waiting:
+                waiting.sort()
+                clock, _, done = waiting.pop(0)
+                done.set()
+
+    assert clock < 12 * 60
+
+
 async def test_a_run_prints_how_many_names_and_logos_failed_per_source_and_why(session, events, monkeypatch, capsys):
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.host == "jobs.ashbyhq.com":
@@ -157,7 +185,7 @@ async def test_a_request_takes_its_turn_only_once_one_of_the_20_before_it_is_don
     assert requested == [f"/v1/boards/{token}/jobs" for token in tokens]
 
 
-async def test_greenhouse_requests_queue_for_their_own_connections(monkeypatch):
+async def test_paced_hosts_queue_for_their_own_connections(monkeypatch):
     pools = {}
 
     async def handle(pool: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
@@ -166,11 +194,12 @@ async def test_greenhouse_requests_queue_for_their_own_connections(monkeypatch):
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
     greenhouse = ["boards-api.greenhouse.io", "job-boards.greenhouse.io"]
-    others = ["api.lever.co", "jobs.lever.co", "api.ashbyhq.com", "jobs.ashbyhq.com", "hrmos.co"]
+    others = ["api.lever.co", "jobs.lever.co", "api.ashbyhq.com", "hrmos.co"]
     async with kansei.board_client() as client:
-        for host in greenhouse + others:
+        for host in [*greenhouse, "jobs.ashbyhq.com", *others]:
             await client.get(f"https://{host}/")
 
     shared = pools["hrmos.co"]
     assert [host for host in pools if pools[host] is shared] == others
     assert pools["boards-api.greenhouse.io"] is pools["job-boards.greenhouse.io"]
+    assert pools["jobs.ashbyhq.com"] is not pools["boards-api.greenhouse.io"]
