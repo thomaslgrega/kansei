@@ -129,7 +129,7 @@ def lever_jobs(*jobs: tuple[str, str]) -> httpx.Response:
 @pytest.fixture
 def web(monkeypatch, ats):
     monkeypatch.setattr(discover, "RETRY_DELAYS", (0, 0))
-    monkeypatch.setattr(sources, "GREENHOUSE_INTERVAL", 0)
+    monkeypatch.setattr(sources.GREENHOUSE, "interval", 0)
     web = FakeWeb(ats)
     web.crawls["CC-MAIN-2026-47"] = FakeCrawl(
         [

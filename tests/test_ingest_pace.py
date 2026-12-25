@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -55,15 +56,64 @@ async def test_a_run_sends_all_its_greenhouse_requests_at_one_pace_of_480_a_minu
 
     assert events == [
         0, "https://boards-api.greenhouse.io/v1/boards/pace1",
+        0.125, "https://job-boards.greenhouse.io/pace1",
         "https://jobs.lever.co/pace3",
-        0.125, "https://boards-api.greenhouse.io/v1/boards/pace2",
-        0.25, "https://job-boards.greenhouse.io/pace1",
         "https://jobs.lever.co/pace3",
+        0.25, "https://boards-api.greenhouse.io/v1/boards/pace2",
         0.375, "https://job-boards.greenhouse.io/pace2",
         0.5, "https://boards-api.greenhouse.io/v1/boards/pace1/jobs",
         "https://api.lever.co/v0/postings/pace3?mode=json",
         0.625, "https://boards-api.greenhouse.io/v1/boards/pace2/jobs",
         0.75, "https://boards-api.greenhouse.io/v1/boards/pace1/jobs/1",
+    ]
+
+
+async def test_a_run_asks_ashby_once_a_board_for_its_name_and_logo_at_90_a_minute(session, events, monkeypatch):
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 0.0)
+    session.execute(delete(Board))
+    session.add_all(Board(source="ashby", token=f"pace{n}") for n in range(1, 4))
+    session.commit()
+
+    await kansei.amain()
+
+    graphql = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiOrganizationFromHostedJobsPageName"
+    assert events == [
+        0, graphql,
+        pytest.approx(2 / 3), graphql,
+        pytest.approx(4 / 3), graphql,
+        "https://api.ashbyhq.com/posting-api/job-board/pace1",
+        "https://api.ashbyhq.com/posting-api/job-board/pace2",
+        "https://api.ashbyhq.com/posting-api/job-board/pace3",
+    ]
+
+
+async def test_a_run_prints_how_many_names_and_logos_failed_per_source_and_why(session, events, monkeypatch, capsys):
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "jobs.ashbyhq.com":
+            match json.loads(request.content)["variables"]["organizationHostedJobsPageName"]:
+                case "named":
+                    return httpx.Response(200, json={"data": {"organization": {"name": "Named"}}})
+                case "limited1" | "limited2":
+                    return httpx.Response(429, json={"error": "Rate limit exceeded"})
+        if request.url.host == "jobs.lever.co":
+            return httpx.Response(200, text="<title>Acme</title>")
+        return httpx.Response(404)
+
+    session.execute(delete(Board))
+    session.add_all(Board(source="ashby", token=token) for token in ("named", "limited1", "limited2"))
+    session.add(Board(source="lever", token="acme", logo_url="https://example.com/acme.png"))
+    session.commit()
+    monkeypatch.setattr(kansei, "board_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+
+    await kansei.amain()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:5] == [
+        "lever names: 1 found, 0 failed",
+        "ashby names: 1 found, 2 failed (HTTP 429: 2)",
+        "ashby logos: 0 found, 3 failed (HTTP 429: 2, no logo: 1)",
+        "  no company name for ashby:limited1",
+        "  no company name for ashby:limited2",
     ]
 
 

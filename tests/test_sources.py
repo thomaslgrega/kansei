@@ -7,9 +7,9 @@ from bs4 import BeautifulSoup
 from kansei import JobPosting, is_candidate, model_input
 from kansei.sources import (
     ASHBY_ORGANIZATION_QUERY,
+    NameAndLogo,
     fetch_ashby,
-    fetch_board_logo,
-    fetch_board_name,
+    fetch_name_and_logo,
     fetch_url,
     from_ashby,
     from_greenhouse,
@@ -432,16 +432,16 @@ async def test_fetch_url_refuses_a_response_that_redirected_a_non_existing_post(
             await fetch_url(client, "https://example.com/jobs/1")
 
 
-async def test_fetch_board_name_reads_the_greenhouse_board_name():
+async def test_the_name_is_read_from_the_greenhouse_board_name():
     def handler(request):
         assert request.url == "https://boards-api.greenhouse.io/v1/boards/anthropic"
         return httpx.Response(200, json={"name": "Anthropic", "content": "<p>About us</p>"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await fetch_board_name(client, "greenhouse", "anthropic") == "Anthropic"
+        assert (await fetch_name_and_logo(client, "greenhouse", "anthropic", ["name"])).name == "Anthropic"
 
 
-async def test_fetch_board_name_reads_the_ashby_organization_name():
+async def test_the_name_is_read_from_the_ashby_organization():
     def handler(request):
         assert request.method == "POST"
         assert request.url == (
@@ -449,12 +449,12 @@ async def test_fetch_board_name_reads_the_ashby_organization_name():
         )
         assert json.loads(request.content)["variables"] == {
             "organizationHostedJobsPageName": "acme",
-            "searchContext": "JobBoard",
+            "searchContext": None,
         }
         return httpx.Response(200, json={"data": {"organization": {"name": " Acme Corp "}}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await fetch_board_name(client, "ashby", "acme") == "Acme Corp"
+        assert (await fetch_name_and_logo(client, "ashby", "acme", ["name"])).name == "Acme Corp"
 
 
 def lever_page(head: str) -> httpx.Response:
@@ -462,7 +462,7 @@ def lever_page(head: str) -> httpx.Response:
     return httpx.Response(200, headers={"content-type": "text/html"}, text=page)
 
 
-async def test_fetch_board_name_reads_the_lever_page_title_not_og_title():
+async def test_the_name_is_read_from_the_lever_page_title_not_og_title():
     def handler(request):
         assert request.url == "https://jobs.lever.co/woven-by-toyota"
         return lever_page(
@@ -471,48 +471,81 @@ async def test_fetch_board_name_reads_the_lever_page_title_not_og_title():
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await fetch_board_name(client, "lever", "woven-by-toyota") == "Woven by Toyota"
+        assert (await fetch_name_and_logo(client, "lever", "woven-by-toyota", ["name"])).name == "Woven by Toyota"
 
 
 @pytest.mark.parametrize(
-    "source, response",
+    "source, response, reason",
     [
-        ("lever", lever_page('<meta property="og:title" content="Mujin jobs">')),
-        ("lever", lever_page("<title>  </title>")),
-        ("greenhouse", httpx.Response(200, json={"name": " "})),
-        ("greenhouse", httpx.Response(200, text="<html>Maintenance</html>")),
-        ("greenhouse", httpx.Response(200, json=["Anthropic"])),
-        ("greenhouse", httpx.Response(200, json={"name": 123})),
-        ("ashby", httpx.Response(200, json={"data": {"organization": None}})),
-        ("ashby", httpx.Response(200, json={"data": {"organization": {"name": ""}}})),
-        ("ashby", httpx.Response(200, json={"data": None, "errors": [{"message": "Bad"}]})),
-        ("ashby", httpx.Response(200, json={"data": {"organization": {"name": 123}}})),
-        ("ashby", httpx.Response(200, json=["Acme"])),
-        ("ashby", httpx.Response(200, text="<html>Maintenance</html>")),
+        ("lever", lever_page('<meta property="og:title" content="Mujin jobs">'), "no name"),
+        ("lever", lever_page("<title>  </title>"), "no name"),
+        ("greenhouse", httpx.Response(200, json={"name": " "}), "no name"),
+        ("greenhouse", httpx.Response(200, text="<html>Maintenance</html>"), "JSONDecodeError"),
+        ("greenhouse", httpx.Response(200, json=["Anthropic"]), "no name"),
+        ("greenhouse", httpx.Response(200, json={"name": 123}), "no name"),
+        ("ashby", httpx.Response(200, json={"data": {"organization": None}}), "no name"),
+        ("ashby", httpx.Response(200, json={"data": {"organization": {"name": ""}}}), "no name"),
+        ("ashby", httpx.Response(200, json={"data": None, "errors": [{"message": "Bad"}]}), "no name"),
+        ("ashby", httpx.Response(200, json={"data": {"organization": {"name": 123}}}), "no name"),
+        ("ashby", httpx.Response(200, json=["Acme"]), "no name"),
+        ("ashby", httpx.Response(200, text="<html>Maintenance</html>"), "JSONDecodeError"),
     ],
 )
-async def test_fetch_board_name_gives_no_name_for_a_missing_blank_or_malformed_one(source, response):
+async def test_a_missing_blank_or_malformed_name_gives_no_name_and_says_why(source, response, reason):
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        assert await fetch_board_name(client, source, "mujininc") is None
+        found = await fetch_name_and_logo(client, source, "mujininc", ["name"])
+    assert found == NameAndLogo(name=None, logo=None, failures={"name": reason})
 
 
 def times_out(request):
     raise httpx.ReadTimeout("timed out", request=request)
 
 
+def refuses(request):
+    raise httpx.ConnectError("refused", request=request)
+
+
 @pytest.mark.parametrize(
-    "source, handler",
+    "source, handler, reason",
     [
-        ("lever", lambda request: httpx.Response(404, text="<title>Not found – 404 error</title>")),
-        ("greenhouse", lambda request: httpx.Response(500, json={"name": "Anthropic"})),
-        ("greenhouse", times_out),
-        ("ashby", lambda request: httpx.Response(500, json={"data": {"organization": {"name": "Acme"}}})),
-        ("ashby", times_out),
+        ("lever", lambda request: httpx.Response(404, text="<title>Not found – 404 error</title>"), "HTTP 404"),
+        ("greenhouse", lambda request: httpx.Response(500, json={"name": "Anthropic"}), "HTTP 500"),
+        ("greenhouse", times_out, "timeout"),
+        ("ashby", lambda request: httpx.Response(429, json={"error": "Rate limit exceeded"}), "HTTP 429"),
+        ("ashby", times_out, "timeout"),
+        ("ashby", refuses, "ConnectError"),
+        ("hrmos", times_out, "timeout"),
     ],
 )
-async def test_fetch_board_name_gives_no_name_when_the_request_fails(source, handler):
+async def test_a_failed_request_gives_no_name_or_logo_and_says_why(source, handler, reason):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await fetch_board_name(client, source, "mujin") is None
+        found = await fetch_name_and_logo(client, source, "mujin")
+    assert found == NameAndLogo(name=None, logo=None, failures={"name": reason, "logo": reason})
+
+
+async def test_one_ashby_request_gives_both_the_name_and_the_logo():
+    requested = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        organization = {"name": "Acme", "theme": {"logoSquareImageUrl": ASHBY_LOGO}}
+        return httpx.Response(200, json={"data": {"organization": organization}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        found = await fetch_name_and_logo(client, "ashby", "acme")
+    assert found == NameAndLogo(name="Acme", logo=ASHBY_LOGO, failures={})
+    assert requested == ["https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiOrganizationFromHostedJobsPageName"]
+
+
+async def test_a_greenhouse_logo_that_fails_leaves_the_name():
+    def handler(request):
+        if request.url.host == "boards-api.greenhouse.io":
+            return httpx.Response(200, json={"name": "Acme"})
+        return httpx.Response(302, headers={"location": "https://acme.com/careers"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        found = await fetch_name_and_logo(client, "greenhouse", "acme")
+    assert found == NameAndLogo(name="Acme", logo=None, failures={"logo": "HTTP 302"})
 
 
 ASHBY_LOGO = "https://app.ashbyhq.com/api/images/org-theme-logo/acme.png"
@@ -603,7 +636,7 @@ def html_page(body: str) -> httpx.Response:
         ),
     ],
 )
-async def test_fetch_board_logo_reads_each_ats_logo_url(source, url, response, logo):
+async def test_the_logo_is_read_from_each_ats(source, url, response, logo):
     requested = []
 
     def handler(request):
@@ -611,22 +644,16 @@ async def test_fetch_board_logo_reads_each_ats_logo_url(source, url, response, l
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await fetch_board_logo(client, source, "acme") == logo
+        assert (await fetch_name_and_logo(client, source, "acme", ["logo"])).logo == logo
     assert requested == [url]
 
 
-async def test_fetch_board_logo_asks_ashby_for_the_theme_logo_of_the_board():
+async def test_the_ashby_query_asks_for_the_theme_logo_of_the_board():
     def handler(request):
         body = json.loads(request.content)
-        assert body["variables"] == {"organizationHostedJobsPageName": "acme", "searchContext": "JobBoard"}
+        assert body["variables"] == {"organizationHostedJobsPageName": "acme", "searchContext": None}
         assert body["query"] == ASHBY_ORGANIZATION_QUERY
         return httpx.Response(200, json={"data": {"organization": {"theme": {"logoSquareImageUrl": ASHBY_LOGO}}}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await fetch_board_logo(client, "ashby", "acme") == ASHBY_LOGO
-
-
-@pytest.mark.parametrize("source", ["greenhouse", "lever", "ashby", "hrmos"])
-async def test_fetch_board_logo_gives_none_when_the_request_fails(source):
-    async with httpx.AsyncClient(transport=httpx.MockTransport(times_out)) as client:
-        assert await fetch_board_logo(client, source, "acme") is None
+        assert (await fetch_name_and_logo(client, "ashby", "acme", ["logo"])).logo == ASHBY_LOGO
