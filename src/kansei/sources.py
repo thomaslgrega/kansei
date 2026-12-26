@@ -257,8 +257,7 @@ class Pace:
 
 # Greenhouse answers 429 past 500 requests a minute from one address, so kansei sends 480.
 GREENHOUSE = Pace(per_minute=480, concurrency=20)
-# jobs.ashbyhq.com answers 429 past about 100 requests a minute; api.ashbyhq.com took 4,900 in one run.
-# At 15 at once, even a run where every request times out keeps this pace.
+# jobs.ashbyhq.com answers 429 past about 100 requests a minute, and 15 at once keeps this pace even if all time out.
 ASHBY_PAGES = Pace(per_minute=90, concurrency=15)
 
 
@@ -399,11 +398,13 @@ async def ashby_organization(client: httpx.AsyncClient, token: str) -> dict:
         })
     response.raise_for_status()
     body = response.json()
-    if isinstance(body, dict) and body.get("errors"):
-        raise GraphQLError(body["errors"])
     data = body.get("data") if isinstance(body, dict) else None
     organization = data.get("organization") if isinstance(data, dict) else None
-    return organization if isinstance(organization, dict) else {}
+    if isinstance(organization, dict):
+        return organization
+    if isinstance(body, dict) and body.get("errors"):
+        raise GraphQLError(body["errors"])
+    return {}
 
 
 def ashby_name(organization: dict) -> str:

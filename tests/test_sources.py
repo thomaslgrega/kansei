@@ -537,6 +537,14 @@ async def test_one_ashby_request_gives_both_the_name_and_the_logo():
     assert requested == ["https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiOrganizationFromHostedJobsPageName"]
 
 
+async def test_an_ashby_error_beside_an_organization_leaves_the_name():
+    answer = {"data": {"organization": {"name": "Acme", "theme": None}}, "errors": [{"message": "Bad theme"}]}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=answer))
+    async with httpx.AsyncClient(transport=transport) as client:
+        found = await fetch_name_and_logo(client, "ashby", "acme")
+    assert found == NameAndLogo(name="Acme", logo=None, failures={"logo": "no logo"})
+
+
 async def test_a_greenhouse_logo_that_fails_leaves_the_name():
     def handler(request):
         if request.url.host == "boards-api.greenhouse.io":

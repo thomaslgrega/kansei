@@ -112,7 +112,8 @@ async def test_ashby_timing_out_on_every_lookup_still_leaves_most_of_the_hour(mo
                 clock, _, done = waiting.pop(0)
                 done.set()
 
-    assert clock < 12 * 60
+    # The last of 1,000 requests leaves after 999 turns and times out 10 seconds later.
+    assert clock == pytest.approx(999 * 60 / 90 + 10)
 
 
 async def test_a_run_prints_how_many_names_and_logos_failed_per_source_and_why(session, events, monkeypatch, capsys):
