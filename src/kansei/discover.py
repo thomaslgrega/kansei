@@ -16,7 +16,14 @@ from sqlalchemy import Row, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from kansei import BOARD_ERRORS, JobPosting, board_client, is_candidate, read_board
+from kansei import (
+    BOARD_ERRORS,
+    JobPosting,
+    board_client,
+    failure_summary,
+    is_candidate,
+    read_board,
+)
 from kansei.config import settings
 from kansei.db import Board, Crawl, engine
 from kansei.sources import (
@@ -26,6 +33,7 @@ from kansei.sources import (
     SLUG,
     SOURCES,
     NotABoard,
+    failure_reason,
     hrmos_get,
     hrmos_headlines,
     parse_board_url,
@@ -226,16 +234,6 @@ async def hrmos_listing(client: httpx.AsyncClient, token: str) -> list[JobPostin
     ]
 
 
-def failure_reason(error: Exception) -> str:
-    match error:
-        case httpx.HTTPStatusError():
-            return f"HTTP {error.response.status_code}"
-        case httpx.TimeoutException():
-            return "timeout"
-        case _:
-            return type(error).__name__
-
-
 async def probe(
     client: httpx.AsyncClient, limit: asyncio.Semaphore, source: str, token: str
 ) -> list[JobPosting] | Exception:
@@ -312,10 +310,9 @@ def show(report: Report, dry_run: bool) -> None:
     for crawl, hosts in report.crawls_incomplete.items():
         print(f"  incomplete {crawl}: reading {', '.join(hosts)} kept failing")
     for source, counts in report.sources.items():
-        reasons = ", ".join(f"{reason}: {count}" for reason, count in counts.failures.most_common())
         print(
             f"{source}: {counts.found} tokens found, {counts.probed} probed, {counts.answered} answered, "
-            f"{counts.failures.total()} failed{f' ({reasons})' if reasons else ''}, "
+            f"{failure_summary(counts.failures)}, "
             f"{counts.with_candidates} boards with candidates, {counts.candidates} candidates"
             + ("" if dry_run else f", {counts.discovered} discovered, {counts.brought_back} brought back")
         )

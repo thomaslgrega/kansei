@@ -55,8 +55,7 @@ from kansei.sources import (
     SLUG,
     SOURCES,
     NotABoard,
-    fetch_board_logo,
-    fetch_board_name,
+    fetch_name_and_logo,
     looks_like_url,
     name_slugs,
     parse_board_url,
@@ -517,8 +516,8 @@ async def fetch_board(http: httpx.AsyncClient, source: str, token: str) -> Fetch
     jobs = await board_jobs(http, source, token)
     if jobs is None:
         return None
-    name, logo = await asyncio.gather(fetch_board_name(http, source, token), fetch_board_logo(http, source, token))
-    return FetchedBoard(jobs, name, logo)
+    found = await fetch_name_and_logo(http, source, token)
+    return FetchedBoard(jobs, found.name, found.logo)
 
 
 def add_board(session: Session, user_id: int, source: str, token: str, fetched: FetchedBoard) -> Board:

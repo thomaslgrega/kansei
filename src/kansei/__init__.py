@@ -44,14 +44,15 @@ from kansei.db import (
 )
 from kansei.llm import PostingFacts, cost_usd, extract, openai_client, prompt_snapshot
 from kansei.sources import (
-    GREENHOUSE_CONCURRENCY,
+    ASHBY_PAGES,
+    GREENHOUSE,
     HRMOS_JOB,
     SOURCES,
     HrmosListing,
-    fetch_board_logo,
-    fetch_board_name,
+    NameAndLogo,
     fetch_hrmos_job,
     fetch_hrmos_listing,
+    fetch_name_and_logo,
     fetch_posting,
     fetch_url,
     is_engineering,
@@ -166,43 +167,45 @@ def remove_board(session: Session, board: str) -> None:
     session.execute(delete(Follow).where(Follow.board_id == board_id))
 
 
-async def fetch_board_names(client: httpx.AsyncClient, boards: list[Board]) -> dict[Board, str | None]:
-    unnamed = [board for board in boards if board.name is None]
-    names = await asyncio.gather(
-        *(fetch_board_name(client, board.source, board.token) for board in unnamed)
-    )
-    return dict(zip(unnamed, names))
+async def fetch_names_and_logos(client: httpx.AsyncClient, boards: list[Board]) -> dict[Board, NameAndLogo]:
+    async def fetch(board: Board) -> NameAndLogo:
+        missing = {"name": board.name is None, "logo": board.logo_url is None}
+        return await fetch_name_and_logo(
+            client, board.source, board.token, [detail for detail in missing if missing[detail]]
+        )
+
+    return dict(zip(boards, await asyncio.gather(*(fetch(board) for board in boards))))
 
 
-def record_name_and_logo_tries(session: Session, boards: Iterable[Board], now: datetime) -> None:
-    ids = [board.id for board in boards]
+def save_names_and_logos(session: Session, found: dict[Board, NameAndLogo], now: datetime) -> None:
+    ids = [board.id for board in found]
     session.execute(update(Board).where(Board.id.in_(ids)).values(name_and_logo_tried_at=now))
-
-
-def save_board_names(session: Session, names: dict[Board, str | None], now: datetime) -> None:
-    record_name_and_logo_tries(session, names, now)
-    for board, name in names.items():
+    for board, (name, logo, _) in found.items():
         if name is not None:
             session.execute(
                 update(Board).where(Board.id == board.id, Board.name.is_(None)).values(name=name)
             )
-
-
-async def fetch_board_logos(client: httpx.AsyncClient, boards: list[Board]) -> dict[Board, str | None]:
-    without_logo = [board for board in boards if board.logo_url is None]
-    logos = await asyncio.gather(
-        *(fetch_board_logo(client, board.source, board.token) for board in without_logo)
-    )
-    return dict(zip(without_logo, logos))
-
-
-def save_board_logos(session: Session, logos: dict[Board, str | None], now: datetime) -> None:
-    record_name_and_logo_tries(session, logos, now)
-    for board, logo in logos.items():
         if logo is not None:
             session.execute(
                 update(Board).where(Board.id == board.id, Board.logo_url.is_(None)).values(logo_url=logo)
             )
+
+
+def failure_summary(failures: Counter[str]) -> str:
+    reasons = ", ".join(f"{reason}: {count}" for reason, count in failures.most_common())
+    return f"{failures.total()} failed{f' ({reasons})' if reasons else ''}"
+
+
+def names_and_logos_report(found: dict[Board, NameAndLogo]) -> list[str]:
+    lines = []
+    for source in SOURCES:
+        answers = [answer for board, answer in found.items() if board.source == source]
+        for detail in ("name", "logo"):
+            got = sum(getattr(answer, detail) is not None for answer in answers)
+            failures = Counter(answer.failures[detail] for answer in answers if detail in answer.failures)
+            if got or failures:
+                lines.append(f"{source} {detail}s: {got} found, {failure_summary(failures)}")
+    return lines
 
 
 def board_client() -> httpx.AsyncClient:
@@ -210,11 +213,14 @@ def board_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=httpx.Timeout(settings.request_timeout, pool=None),
         limits=httpx.Limits(max_connections=settings.board_concurrency),
-        # Its own connections, so a Greenhouse request whose turn has come doesn't queue behind other sources.
+        # Its own connections, so a paced request whose turn has come doesn't queue behind other sources.
         mounts={
             "https://*.greenhouse.io": httpx.AsyncHTTPTransport(
-                limits=httpx.Limits(max_connections=GREENHOUSE_CONCURRENCY)
-            )
+                limits=httpx.Limits(max_connections=GREENHOUSE.concurrency)
+            ),
+            "https://jobs.ashbyhq.com": httpx.AsyncHTTPTransport(
+                limits=httpx.Limits(max_connections=ASHBY_PAGES.concurrency)
+            ),
         },
     )
 
@@ -546,14 +552,13 @@ async def ingest(client: httpx.AsyncClient) -> None:
     now = datetime.now(UTC)
     with Session(engine) as session:
         to_backfill = boards_to_backfill(session, now, settings.name_and_logo_boards_per_run)
-    names, logos = await asyncio.gather(
-        fetch_board_names(client, to_backfill), fetch_board_logos(client, to_backfill)
-    )
+    found = await fetch_names_and_logos(client, to_backfill)
     with Session(engine) as session, session.begin():
-        save_board_names(session, names, now)
-        save_board_logos(session, logos, now)
-    for board, name in names.items():
-        if name is None:
+        save_names_and_logos(session, found, now)
+    for line in names_and_logos_report(found):
+        print(line)
+    for board, answer in found.items():
+        if "name" in answer.failures:
             print(f"  no company name for {board.source}:{board.token}")
 
     with Session(engine) as session:

@@ -13,9 +13,9 @@ from kansei import HrmosPosting, is_candidate, model_input, pages_to_open, valid
 from kansei.db import Board, HrmosPage, Posting
 from kansei.sources import (
     HrmosListing,
-    fetch_board_name,
     fetch_hrmos,
     fetch_hrmos_listing,
+    fetch_name_and_logo,
 )
 
 BOARD = "https://hrmos.co/pages/acme/jobs"
@@ -191,11 +191,11 @@ async def test_the_model_reads_the_title_and_the_plain_job_description(descripti
         pytest.param(None, None, id="not found"),
     ],
 )
-async def test_fetch_board_name_reads_the_hrmos_board_heading(page, name):
+async def test_the_name_is_read_from_the_hrmos_board_heading(page, name):
     hrmos = FakeHrmos({} if page is None else {BOARD: page})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(hrmos.handle)) as client:
-        assert await fetch_board_name(client, "hrmos", "acme") == name
+        assert (await fetch_name_and_logo(client, "hrmos", "acme", ["name"])).name == name
     assert hrmos.requested == [BOARD]
 
 

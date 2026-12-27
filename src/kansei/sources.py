@@ -3,10 +3,10 @@ import html
 import json
 import re
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Collection
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 from urllib.parse import parse_qs, urljoin, urlsplit
 from weakref import WeakKeyDictionary
 
@@ -231,39 +231,45 @@ async def get_json(client: httpx.AsyncClient, url: str) -> dict | list:
     return json.loads(body)
 
 
+class Pace:
+    """Spaces the requests to one ATS and caps how many are out at once, across everything one client fetches."""
+
+    def __init__(self, per_minute: int, concurrency: int) -> None:
+        self.interval = 60 / per_minute
+        self.concurrency = concurrency
+        self.next_turn: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+        self.limits: WeakKeyDictionary[httpx.AsyncClient, asyncio.Semaphore] = WeakKeyDictionary()
+
+    async def turn(self, client: httpx.AsyncClient) -> None:
+        now = asyncio.get_running_loop().time()
+        turn = max(now, self.next_turn.get(client, now))
+        self.next_turn[client] = turn + self.interval
+        await asyncio.sleep(turn - now)
+
+    @asynccontextmanager
+    async def slot(self, client: httpx.AsyncClient) -> AsyncIterator[None]:
+        limit = self.limits.setdefault(client, asyncio.Semaphore(self.concurrency))
+        # The turn comes after the slot, so requests can't pile up past their turns and leave in a burst.
+        async with limit:
+            await self.turn(client)
+            yield
+
+
 # Greenhouse answers 429 past 500 requests a minute from one address, so kansei sends 480.
-GREENHOUSE_INTERVAL = 60 / 480
-GREENHOUSE_CONCURRENCY = 20
-# Keyed by client so everything fetched through one client shares the pace.
-GREENHOUSE_NEXT_TURN: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
-GREENHOUSE_LIMITS: WeakKeyDictionary[httpx.AsyncClient, asyncio.Semaphore] = WeakKeyDictionary()
-
-
-async def greenhouse_turn(client: httpx.AsyncClient) -> None:
-    now = asyncio.get_running_loop().time()
-    turn = max(now, GREENHOUSE_NEXT_TURN.get(client, now))
-    GREENHOUSE_NEXT_TURN[client] = turn + GREENHOUSE_INTERVAL
-    await asyncio.sleep(turn - now)
-
-
-@asynccontextmanager
-async def greenhouse_slot(client: httpx.AsyncClient) -> AsyncIterator[None]:
-    limit = GREENHOUSE_LIMITS.setdefault(client, asyncio.Semaphore(GREENHOUSE_CONCURRENCY))
-    # The turn comes after the slot, so requests can't pile up past their turns and leave in a burst.
-    async with limit:
-        await greenhouse_turn(client)
-        yield
+GREENHOUSE = Pace(per_minute=480, concurrency=20)
+# jobs.ashbyhq.com answers 429 past about 100 requests a minute, and 15 at once keeps this pace even if all time out.
+ASHBY_PAGES = Pace(per_minute=90, concurrency=15)
 
 
 async def greenhouse_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
-    async with greenhouse_slot(client):
+    async with GREENHOUSE.slot(client):
         response = await client.get(url)
     response.raise_for_status()
     return response
 
 
 async def greenhouse_json(client: httpx.AsyncClient, url: str) -> dict:
-    async with greenhouse_slot(client):
+    async with GREENHOUSE.slot(client):
         return await get_json(client, url)
 
 
@@ -378,35 +384,37 @@ async def lever_name(client: httpx.AsyncClient, token: str) -> str:
     return title.get_text() if title else ""
 
 
+class GraphQLError(ValueError):
+    pass
+
+
 async def ashby_organization(client: httpx.AsyncClient, token: str) -> dict:
-    response = await client.post(ASHBY_GRAPHQL, json={
-        "operationName": "ApiOrganizationFromHostedJobsPageName",
-        "variables": {"organizationHostedJobsPageName": token, "searchContext": "JobBoard"},
-        "query": ASHBY_ORGANIZATION_QUERY,
-    })
+    async with ASHBY_PAGES.slot(client):
+        response = await client.post(ASHBY_GRAPHQL, json={
+            "operationName": "ApiOrganizationFromHostedJobsPageName",
+            # "JobBoard", which the hosted page sends, finds nothing for some boards the posting API still answers.
+            "variables": {"organizationHostedJobsPageName": token, "searchContext": None},
+            "query": ASHBY_ORGANIZATION_QUERY,
+        })
     response.raise_for_status()
     body = response.json()
     data = body.get("data") if isinstance(body, dict) else None
     organization = data.get("organization") if isinstance(data, dict) else None
-    return organization if isinstance(organization, dict) else {}
+    if isinstance(organization, dict):
+        return organization
+    if isinstance(body, dict) and body.get("errors"):
+        raise GraphQLError(body["errors"])
+    return {}
 
 
-async def ashby_name(client: httpx.AsyncClient, token: str) -> str:
-    name = (await ashby_organization(client, token)).get("name")
+def ashby_name(organization: dict) -> str:
+    name = organization.get("name")
     return name if isinstance(name, str) else ""
 
 
 async def hrmos_name(client: httpx.AsyncClient, token: str) -> str:
     heading = BeautifulSoup(await hrmos_get(client, HRMOS_BOARD.format(token=token)), "html.parser").h1
     return re.sub(r"(すべての)?求人一覧$", "", heading.get_text(strip=True)) if heading else ""
-
-
-async def fetch_board_name(client: httpx.AsyncClient, source: str, token: str) -> str | None:
-    try:
-        name = await NAMES[source](client, token)
-    except (httpx.HTTPError, ValueError):
-        return None
-    return name.strip() or None
 
 
 def image_url(page: httpx.Response, src: str | None) -> str:
@@ -427,8 +435,8 @@ async def lever_logo(client: httpx.AsyncClient, token: str) -> str:
     return image_url(response, logo.get("src") if logo else None)
 
 
-async def ashby_logo(client: httpx.AsyncClient, token: str) -> str:
-    theme = (await ashby_organization(client, token)).get("theme")
+def ashby_logo(organization: dict) -> str:
+    theme = organization.get("theme")
     logo = theme.get("logoSquareImageUrl") if isinstance(theme, dict) else None
     return logo if isinstance(logo, str) else ""
 
@@ -439,18 +447,72 @@ async def hrmos_logo(client: httpx.AsyncClient, token: str) -> str:
     return image.get("content", "") if image else ""
 
 
-async def fetch_board_logo(client: httpx.AsyncClient, source: str, token: str) -> str | None:
-    try:
-        logo = (await LOGOS[source](client, token)).strip()
-    except (httpx.HTTPError, ValueError):
-        return None
-    # The page puts it in an <img src>, so only a web address will do.
-    return logo if urlsplit(logo).scheme in {"http", "https"} else None
-
-
 SOURCES = {"greenhouse": fetch_greenhouse, "lever": fetch_lever, "ashby": fetch_ashby, "hrmos": fetch_hrmos}
-NAMES = {"greenhouse": greenhouse_name, "lever": lever_name, "ashby": ashby_name, "hrmos": hrmos_name}
-LOGOS = {"greenhouse": greenhouse_logo, "lever": lever_logo, "ashby": ashby_logo, "hrmos": hrmos_logo}
+NAMES = {"greenhouse": greenhouse_name, "lever": lever_name, "hrmos": hrmos_name}
+LOGOS = {"greenhouse": greenhouse_logo, "lever": lever_logo, "hrmos": hrmos_logo}
+
+type Detail = Literal["name", "logo"]
+
+
+class NameAndLogo(NamedTuple):
+    name: str | None
+    logo: str | None
+    failures: dict[Detail, str]
+
+
+def failure_reason(error: Exception) -> str:
+    match error:
+        case httpx.HTTPStatusError():
+            return f"HTTP {error.response.status_code}"
+        case httpx.TimeoutException():
+            return "timeout"
+        case _:
+            return type(error).__name__
+
+
+async def answer_or_error[T](answer: Awaitable[T]) -> T | Exception:
+    try:
+        return await answer
+    except (httpx.HTTPError, ValueError) as error:
+        return error
+
+
+async def names_and_logos_or_errors(
+    client: httpx.AsyncClient, source: str, token: str, wanted: Collection[Detail]
+) -> dict[Detail, str | Exception]:
+    if source == "ashby":
+        organization = await answer_or_error(ashby_organization(client, token))
+        if isinstance(organization, Exception):
+            return dict.fromkeys(wanted, organization)
+        read = {"name": ashby_name, "logo": ashby_logo}
+        return {detail: read[detail](organization) for detail in wanted}
+    fetch = {"name": NAMES[source], "logo": LOGOS[source]}
+    answers = await asyncio.gather(*(answer_or_error(fetch[detail](client, token)) for detail in wanted))
+    return dict(zip(wanted, answers))
+
+
+def is_web_address(text: str) -> bool:
+    try:
+        return urlsplit(text).scheme in {"http", "https"}
+    except ValueError:
+        return False
+
+
+async def fetch_name_and_logo(
+    client: httpx.AsyncClient, source: str, token: str, wanted: Collection[Detail] = ("name", "logo")
+) -> NameAndLogo:
+    found: dict[Detail, str] = {}
+    failures: dict[Detail, str] = {}
+    for detail, answer in (await names_and_logos_or_errors(client, source, token, wanted)).items():
+        if isinstance(answer, Exception):
+            failures[detail] = failure_reason(answer)
+        # The page puts the logo in an <img src>, so only a web address will do.
+        elif answer.strip() and (detail == "name" or is_web_address(answer.strip())):
+            found[detail] = answer.strip()
+        else:
+            failures[detail] = f"no {detail}"
+    return NameAndLogo(found.get("name"), found.get("logo"), failures)
+
 
 BOARD_HOSTS = {
     "boards.greenhouse.io": "greenhouse",
